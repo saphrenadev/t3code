@@ -1,4 +1,5 @@
 import { htmlRenderCitation } from "@t3tools/client-runtime/html-render-citation";
+import { VibeEditButton } from "./VibeTurnEditor";
 import { ReadAloudButton, toastReadAloudError } from "./ReadAloudButton";
 import {
   clearReadAloudHover,
@@ -297,6 +298,9 @@ function AssistantMessageMeta({
       {projectedItem && projectedItem.item.status !== "completed" ? (
         <AssistantStatusBadge status={projectedItem.item.status} />
       ) : null}
+      {!message.streaming && message.runId && message.text && (
+        <VibeEditButton target={{ kind: "reply", runId: message.runId, text: message.text }} />
+      )}
       <AssistantCopyButton
         message={message}
         showCopyButton={showCopyButton}

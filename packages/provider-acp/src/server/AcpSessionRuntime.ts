@@ -188,6 +188,8 @@ export interface AcpSessionRuntimeStartResult {
 }
 
 export interface AcpSessionActivationOptions {
+  /** Observe quarantined history without publishing it as new conversation events. */
+  readonly onReplay?: (notification: EffectAcpSchema.SessionNotification) => void;
   readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
@@ -657,6 +659,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
               : current,
           );
         }
+        if (loadingThisSession) gate.value.onReplay?.(notification);
         if (sessionUpdateIsReplay(notification)) {
           return;
         }
@@ -836,6 +839,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 
   const runLoadSession = (
     loadPayload: EffectAcpSchema.LoadSessionRequest,
+    onReplay?: AcpSessionActivationOptions["onReplay"],
   ): Effect.Effect<EffectAcpSchema.LoadSessionResponse, EffectAcpErrors.AcpError> =>
     sessionLoadSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -844,6 +848,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           Option.some({
             sessionId: loadPayload.sessionId,
             lastActivityAtNanos: yield* Clock.monotonicTimeNanos,
+            ...(onReplay === undefined ? {} : { onReplay }),
           }),
         );
         yield* logRequest({ method: "session/load", payload: loadPayload, status: "started" });
@@ -1418,7 +1423,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             ...sessionSetupFields(started.initializeResult),
             mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
           } satisfies EffectAcpSchema.LoadSessionRequest;
-          return runLoadSession(requestPayload);
+          return runLoadSession(requestPayload, activationOptions?.onReplay);
         }),
         Effect.flatMap((response) => adoptSession(sessionId, response)),
       ),

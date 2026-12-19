@@ -301,6 +301,7 @@ const NATIVE_GOAL_TERMINAL_MARKER = /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/;
 
 export interface AcpAdapterRuntimeInput {
   readonly cwd: string;
+  readonly threadId?: ThreadId;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
   readonly extraRoots?: ReadonlyArray<string>;
   readonly mcpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
@@ -490,6 +491,13 @@ interface AcpSubagentModel {
 }
 
 export interface AcpAdapterFlavor {
+  readonly rewindSession?: (input: {
+    readonly runtime: AcpSessionRuntime.AcpSessionRuntime["Service"];
+    readonly sessionId: string;
+    readonly options: AcpSessionRuntime.AcpSessionActivationOptions;
+    readonly kept: string;
+    readonly discarded: ReadonlyArray<string>;
+  }) => Effect.Effect<AcpSessionRuntime.AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError>;
   readonly buildAttachmentPrompt?: (input: {
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -886,6 +894,9 @@ export interface AcpAdapterFlavor {
   readonly sessionCarriesPullRequestLinking?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
+  /** True when a thread uses a custom system prompt and should omit T3's injected prompt instructions. */
+  readonly onPromptPrepared?: (threadId: ThreadId, messageId: MessageId) => void;
+  readonly shouldSkipT3Instructions?: (threadId: ThreadId) => boolean;
 }
 
 /**
@@ -4270,6 +4281,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         ): AcpAdapterRuntimeInput => {
           return {
             cwd: sessionCwd,
+            threadId: input.threadId,
             runtimePolicy: input.runtimePolicy,
             ...(input.runtimePolicy.workspace === undefined
               ? {}
@@ -12117,7 +12129,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             deliveredContext,
             isNativeSlashCommand,
           );
-          const text = isNativeSlashCommand
+          flavor.onPromptPrepared?.(turnInput.threadId, turnInput.message.messageId);
+          const skipT3Instructions = flavor.shouldSkipT3Instructions?.(turnInput.threadId) === true;
+          const text = isNativeSlashCommand || skipT3Instructions
             ? messageText
             : t3AcpPromptWithInstructions({
                 prompt: messageText,
@@ -12145,6 +12159,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const runtimeInstructionsDigest = runtimeInstructionDigest(runtimeInstructions);
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
+            !skipT3Instructions &&
             !isNativeSlashCommand &&
             (compactionMarker !== undefined ||
               delivered?.runtimeInstructions?.landed !== true ||
@@ -14414,8 +14429,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           rollbackThread: Effect.fn("AcpAdapter.rollbackThread")(
             function* (rollbackInput) {
               const rollbackThreadId = rollbackInput.providerThread.appThreadId;
+              const rewindSession = flavor.rewindSession;
               const inFlightPrewarm = yield* Ref.get(prewarmFiber);
+              // A native rewind keeps the session, so it never takes the clean-session shortcut.
+              const rewindsNatively =
+                rewindSession !== undefined && rollbackInput.target.type === "provider_turn";
               if (
+                !rewindsNatively &&
                 inFlightPrewarm !== null &&
                 rollbackThreadId !== null &&
                 inFlightPrewarm.threadId === rollbackThreadId &&
@@ -14472,31 +14492,60 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   // Defer session/new and any runtime restart out of the revert critical path;
                   // warm a fresh empty session in the background while the user edits.
                   itemIdentityVersion = 2;
-                  agentWork = null;
-                  agentBackgroundWork = null;
-                  rootForegroundWork = undefined;
-                  agentRequests.clear();
-                  nativeChildren.clear();
-                  if (!keepPrewarmed) {
+                  const { providerThread, target } = rollbackInput;
+                  const threadId = providerThread.appThreadId;
+                  let rewoundSessionId: string | null = null;
+                  if (rewindSession !== undefined && target.type === "provider_turn") {
+                    const sessionId = yield* nativeThreadId(driver, providerThread);
+                    const discarded = target.rewindPrompts;
+                    if (!canLoadSession || !discarded?.length || !target.message?.text) {
+                      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver,
+                        detail:
+                          "Cannot verify the native rewind boundary. The conversation was left unchanged.",
+                      });
+                    }
                     yield* Ref.set(prewarmedSession, null);
-                    yield* Ref.set(activeSessionId, null);
-                    yield* Ref.set(activeSessionSetup, null);
-                    yield* resetPublishedCatalogKey;
-                  }
-                  yield* cancelPendingRuntimeRequests();
-                  yield* clearConversationState;
-                  if (rolledBackSessionId !== null || rolledBackNativeId !== null) {
-                    yield* Ref.update(providerThreadByNativeSessionId, (current) => {
-                      const next = new Map(current);
-                      if (!keepPrewarmed && rolledBackSessionId !== null) {
-                        next.delete(rolledBackSessionId);
-                      }
-                      if (rolledBackNativeId !== null) next.delete(rolledBackNativeId);
-                      return next;
+                    yield* restartRuntimeAfterTeardownIfRequired(threadId);
+                    const mcp = yield* readSessionMcpContext(threadId);
+                    prepareTerminalEnvironment(mcp.processEnvironment, sessionId);
+                    // Never retry a destructive extension request or substitute a summary on failure.
+                    const rewound = yield* rewindSession({
+                      runtime,
+                      sessionId,
+                      options: acpMcpActivation(mcp),
+                      kept: target.message.text,
+                      discarded,
                     });
-                  }
-                  if (rollbackThreadId !== null && !keepPrewarmed) {
-                    yield* scheduleRollbackPrewarm(rollbackThreadId);
+                    yield* commitReplacementSession(threadId, rewound);
+                    rewoundSessionId = rewound.sessionId;
+                  } else {
+                    agentWork = null;
+                    agentBackgroundWork = null;
+                    rootForegroundWork = undefined;
+                    agentRequests.clear();
+                    nativeChildren.clear();
+                    if (!keepPrewarmed) {
+                      yield* Ref.set(prewarmedSession, null);
+                      yield* Ref.set(activeSessionId, null);
+                      yield* Ref.set(activeSessionSetup, null);
+                      yield* resetPublishedCatalogKey;
+                    }
+                    yield* cancelPendingRuntimeRequests();
+                    yield* clearConversationState;
+                    if (rolledBackSessionId !== null || rolledBackNativeId !== null) {
+                      yield* Ref.update(providerThreadByNativeSessionId, (current) => {
+                        const next = new Map(current);
+                        if (!keepPrewarmed && rolledBackSessionId !== null) {
+                          next.delete(rolledBackSessionId);
+                        }
+                        if (rolledBackNativeId !== null) next.delete(rolledBackNativeId);
+                        return next;
+                      });
+                    }
+                    if (rollbackThreadId !== null && !keepPrewarmed) {
+                      yield* scheduleRollbackPrewarm(rollbackThreadId);
+                    }
                   }
                   const now = yield* DateTime.now;
                   const { deliveredInstructions: _discarded, ...nativeMetadata } =
@@ -14504,13 +14553,20 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   return {
                     providerThread: {
                       ...rollbackInput.providerThread,
-                      nativeThreadRef: null,
+                      nativeThreadRef:
+                        rewoundSessionId === null
+                          ? null
+                          : {
+                              driver,
+                              nativeId: rewoundSessionId,
+                              strength: "strong" as const,
+                            },
                       nativeConversationHeadRef: null,
                       nativeMetadata: {
                         ...nativeMetadata,
                         itemIdentityVersion: 2 as const,
                       },
-                      status: "not_loaded" as const,
+                      status: rewoundSessionId === null ? ("not_loaded" as const) : ("idle" as const),
                       updatedAt: now,
                     },
                     messages: [],
