@@ -1,4 +1,5 @@
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
+import { VibeEditButton, useVibeEditing } from "./VibeTurnEditor";
 import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
 import { filePreviewKind } from "@t3tools/shared/filePreview";
@@ -54,6 +55,7 @@ import {
   MonitorUpIcon,
   Redo2Icon,
   PencilIcon,
+  RotateCcwIcon,
   LinkIcon,
 } from "lucide-react";
 import { Button } from "../ui/button";
@@ -600,6 +602,7 @@ function AutomationMessageRow({
               alwaysVisible
             />
             <div className="flex items-center gap-0.5">
+              <VibeEditButton target={{ kind: "user", messageId: row.message.id }} />
               {typeof revertTurnCount === "number" && (
                 <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
               )}
@@ -1160,6 +1163,7 @@ function UserTimelineRow({
         )}
       </SharedTooltipTrigger>
       <div className={cn("flex items-center gap-0.5", floatActions && "flex-wrap justify-end")}>
+        <VibeEditButton target={{ kind: "user", messageId: row.message.id }} />
         {typeof revertTurnCount === "number" && (
           <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
         )}
@@ -1515,6 +1519,7 @@ function RevertUserMessageButton({
   const ctx = use(TimelineRowCtx);
   const activity = use(TimelineRowActivityCtx);
   const gt = useGT();
+  const vibe = useVibeEditing();
 
   return (
     <SharedTooltipTrigger
@@ -1525,16 +1530,16 @@ function RevertUserMessageButton({
           variant="ghost"
           disabled={activity.isRevertingCheckpoint || activity.isWorking}
           onClick={() => ctx.onRevertToTurnCount(turnCount, messageId)}
-          aria-label={gt`Edit from here`}
+          aria-label={vibe ? "Rewind original thread" : gt`Edit from here`}
         />
       }
       label={
         <>
-          <T>Edit from here</T>
+          {vibe ? "Rewind original thread" : <T>Edit from here</T>}
         </>
       }
     >
-      <PencilIcon className="size-3" />
+      {vibe ? <RotateCcwIcon className="size-3" /> : <PencilIcon className="size-3" />}
     </SharedTooltipTrigger>
   );
 }
