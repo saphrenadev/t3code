@@ -38,6 +38,7 @@ import {
   createAppleSpeechVoiceInputPlatform,
   createBrowserVoiceInputPlatform,
 } from "./browserVoiceInput";
+import { createParakeetVoiceInputPlatform, readParakeet } from "./parakeetSpeech";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
 import {
   bindAudioGrant,
@@ -105,7 +106,7 @@ export type VoiceInputSessionActivity = {
 };
 
 type SessionKey = {
-  /** Apple Speech and attachment-only sessions don't need an environment. */
+  /** On-device speech and attachment-only sessions don't need an environment. */
   readonly environmentId: EnvironmentId | null;
   readonly grantId: string | null;
   readonly cloudProvider: CloudSpeechProvider | undefined;
@@ -233,7 +234,9 @@ export class VoiceInputSession {
             if (!this.disposed) this.publishActivity({ ...this.activity, preview });
           },
         })
-      : createAppleSpeechVoiceInputPlatform(platformInput);
+      : readParakeet().phase === "unsupported"
+        ? createAppleSpeechVoiceInputPlatform(platformInput)
+        : createParakeetVoiceInputPlatform(platformInput);
     const postProcess: NonNullable<VoiceInputControllerDependencies["postProcess"]> = (
       transcript,
       options,
