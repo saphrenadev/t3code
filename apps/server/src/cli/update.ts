@@ -2,6 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CLI_RELEASE_BASE_URL_ENV,
   CLI_RELEASE_CHANNELS,
+  CLI_RELEASE_REPOSITORY,
   cliReleaseIndexPageUrl,
   cliReleaseChannelOf,
   newestCliReleaseVersion,
@@ -17,6 +18,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Argument from "effect/cli/Argument";
 import * as CliError from "effect/cli/CliError";
@@ -39,11 +41,13 @@ import {
   isUnpublishedRelease,
   pinnedRuntimePaths,
   PinnedRuntimeInstallError,
+  type PinnedRuntimePaths,
   PinnedRuntimePreflightBlockedError,
   pinnedRuntimeVersionsDir,
   prunePinnedRuntimes,
   recordPinnedRuntimeLauncher,
   resolveLauncherPath,
+  stageHotfixRuntime,
   windowsShimTarget,
   writePosixLauncher,
 } from "../cloud/pinnedRuntime.ts";
@@ -52,11 +56,18 @@ import {
   decodeServiceUnit,
   isExactServiceVersion,
 } from "../cloud/serviceProtocol.ts";
+import type * as ServerConfig from "../config.ts";
+import { selectServiceHotfix } from "../serviceLauncher.ts";
+import { hotfixIsUnfinished, readHotfixState, type HotfixRuntime } from "../cloud/serviceHotfix.ts";
 import { runStagedServicePreflight } from "../cloud/servicePreflight.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
+import {
+  isProcessAlive,
+  readLiveServerRuntimeState,
+  readPersistedServerRuntimeState,
+} from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import { followLauncherSymlinks, hostShellWord } from "./invocation.ts";
 import { createUpdateProgress } from "./updateProgress.ts";
@@ -177,7 +188,7 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
       reason:
         githubToken === undefined
           ? `No published preview release was found. If it's behind auth, run \`${command}\`.`
-          : "No preview release was found. Make sure your GitHub token has access to pingdotgg/t3code.",
+          : `No preview release was found. Make sure your GitHub token has access to ${CLI_RELEASE_REPOSITORY}.`,
     });
   }
   return yield* new CliUpdateError({ reason: `No published ${channel} release was found.` });
@@ -402,6 +413,7 @@ export const updateCommand = Command.make("update", {
       const logLevel = yield* GlobalFlag.LogLevel;
       const config = yield* resolveCliAuthConfig(flags, logLevel);
       return yield* runUpdate({
+        config,
         baseDir: config.baseDir,
         logsDir: config.logsDir,
         databasePath: config.dbPath,
@@ -469,7 +481,121 @@ const belongsToBootService = Effect.fn("cli.update.belongs_to_boot_service")(fun
   return false;
 });
 
+/** Whether the background service may restart now; without a terminal only --yes says so. */
+const confirmServiceRestart = Effect.fn("cli.update.confirm_service_restart")(function* (
+  assumeYes: boolean,
+) {
+  yield* Console.log(
+    "  A background service is installed for this T3 home. Restarting it interrupts anything running in it: agent turns, terminals, remote clients.",
+  );
+  if (assumeYes) return true;
+  if (process.stdin.isTTY && process.stdout.isTTY) {
+    return yield* Prompt.run(
+      Prompt.Confirm({
+        message: "Restart the background service once the download is verified?",
+        initial: true,
+      }),
+    ).pipe(Effect.catchTags({ QuitError: () => Effect.succeed(false) }));
+  }
+  yield* Console.log(
+    "  Not a terminal, so the service keeps running its current version. Rerun with --yes to restart it now, or run `t3 service restart` later.",
+  );
+  return false;
+});
+
+const HOTFIX_SETTLE_TIMEOUT = Duration.minutes(3);
+
+/**
+ * Leaves a rebuild of the running version for the service launcher, which swaps it in at its next
+ * start and puts the old build back if the new one does not come up. Without a service this
+ * process swaps it in. Returns what to tell the user.
+ */
+const applyHotfix = Effect.fn("cli.update.apply_hotfix")(function* (input: {
+  readonly baseDir: string;
+  readonly hotfix: HotfixRuntime;
+  readonly config: ServerConfig.ServerConfig["Service"] | undefined;
+  readonly restartService: boolean | undefined;
+  readonly service: BootService.BootService["Service"];
+}) {
+  const { baseDir, hotfix } = input;
+  const failWith = (reason: string) => (cause: unknown) => new CliUpdateError({ reason, cause });
+  const running =
+    input.config === undefined
+      ? undefined
+      : Option.getOrUndefined(
+          yield* readLiveServerRuntimeState(input.config.serverRuntimeStatePath),
+        );
+  if (running !== undefined && input.config !== undefined && input.restartService === true) {
+    if (!running.serviceManaged) {
+      return yield* new CliUpdateError({
+        reason: "Stop the server started by hand before applying this build.",
+      });
+    }
+    // The server uses the release resolver here while constructing its environment.
+    // Loading the CLI's auth layer at module scope would depend on that same environment.
+    const { requestHotfix } = yield* Effect.promise(() => import("./hotfixHandoff.ts"));
+    const result = yield* requestHotfix(input.config, running.origin, hotfix.version).pipe(
+      Effect.mapError(
+        failWith(
+          "The running service could not accept this rebuild. Check its version and launcher before retrying.",
+        ),
+      ),
+    );
+    if (result.updateId !== hotfix.to)
+      return yield* new CliUpdateError({
+        reason: "The server selected a different build. Check the service status.",
+      });
+    if ((yield* HostProcess.Environment).T3_SERVICE_LAUNCHER_CONTEXT !== undefined)
+      return `The background service is switching to the latest build of ${hotfix.version}.`;
+  } else {
+    yield* Effect.tryPromise({
+      try: () =>
+        selectServiceHotfix(baseDir, hotfix, { standalone: input.restartService === undefined }),
+      catch: (cause) =>
+        new CliUpdateError({
+          reason: cause instanceof Error ? cause.message : "Could not stage the update.",
+          cause,
+        }),
+    });
+    if (input.restartService === undefined)
+      return `Installed the latest build of ${hotfix.version}`;
+    if (!input.restartService) {
+      return `The latest build of ${hotfix.version} is ready. Run \`t3 service restart\` to switch to it.`;
+    }
+    const restarted = yield* input.service.restart.pipe(
+      Effect.mapError((cause) =>
+        failWith(`Could not restart the service: ${cause.message}`)(cause),
+      ),
+    );
+    if (restarted === "queued") {
+      return `The background service restarts on the latest build of ${hotfix.version} outside this session`;
+    }
+    if (restarted === "skipped")
+      return yield* new CliUpdateError({ reason: "The service belongs to another T3 home." });
+  }
+  const settled = yield* Effect.promise(() => readHotfixState(baseDir)).pipe(
+    Effect.repeat({ while: hotfixIsUnfinished, schedule: Schedule.spaced("1 second") }),
+    Effect.timeoutOption(HOTFIX_SETTLE_TIMEOUT),
+  );
+  if (Option.isNone(settled)) {
+    return yield* new CliUpdateError({
+      reason: `The background service is still starting the latest build of ${hotfix.version}. Check \`t3 service status\`.`,
+    });
+  }
+  if (settled.value?.to !== hotfix.to)
+    return yield* new CliUpdateError({
+      reason: "The service selected a different build. Check its status.",
+    });
+  if (settled.value.phase !== "committed") {
+    return yield* new CliUpdateError({
+      reason: `The latest build of ${hotfix.version} did not start (${settled.value?.reason ?? "unknown"}), so the background service went back to the one before it.`,
+    });
+  }
+  return `Background service restarted on the latest build of ${hotfix.version}`;
+});
+
 export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
+  readonly config?: ServerConfig.ServerConfig["Service"];
   readonly baseDir: string;
   readonly logsDir: string;
   readonly databasePath: string;
@@ -568,7 +694,108 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
       ? serviceVersion
       : currentVersion;
 
+  const releaseBaseUrl =
+    mirror?.feedUrl ?? (environment[CLI_RELEASE_BASE_URL_ENV]?.trim() || undefined);
+  const installInput = {
+    onProgress: progress.report,
+    baseDir: input.baseDir,
+    version: targetVersion,
+    fs,
+    path,
+    runner,
+    httpClient,
+    platform,
+    arch,
+    releaseBaseUrl,
+    githubToken: releaseBaseUrl === undefined ? githubToken : undefined,
+    validate: (runtime: PinnedRuntimePaths) =>
+      runStagedServicePreflight({
+        runner,
+        runtime,
+        targetVersion,
+        databasePath: input.databasePath,
+      }).pipe(
+        Effect.catchTags({
+          PinnedRuntimeInstallError: (error) =>
+            Effect.fail(
+              error.exitCode === undefined
+                ? error
+                : new PinnedRuntimePreflightBlockedError({
+                    version: targetVersion,
+                    reason: `t3@${targetVersion} could not confirm it supports this database (its check exited with code ${error.exitCode}), so t3 did not switch to it.`,
+                  }),
+            ),
+        }),
+      ),
+  };
+  const explainInstallFailure = <A>(
+    install: Effect.Effect<A, PinnedRuntimeInstallError | PinnedRuntimePreflightBlockedError>,
+  ) =>
+    install.pipe(
+      Effect.ensuring(Effect.sync(progress.finish)),
+      Effect.catchTags({
+        PinnedRuntimePreflightBlockedError: (error) =>
+          Effect.fail(new CliUpdateError({ reason: error.reason })),
+      }),
+      Effect.catchIf(
+        (error): error is PinnedRuntimeInstallError =>
+          isPinnedRuntimeInstallError(error) &&
+          releaseBaseUrl === undefined &&
+          githubToken !== undefined &&
+          error.downloadHost === "api.github.com" &&
+          (error.httpStatus === 401 || error.httpStatus === 403),
+        (error) =>
+          Effect.fail(
+            new CliUpdateError({
+              reason:
+                "GitHub rejected the provided token while downloading t3. Check `--github-token` (or GH_TOKEN / GITHUB_TOKEN).",
+              cause: error,
+            }),
+          ),
+      ),
+      Effect.catchIf(isUnpublishedRelease, () => {
+        if (mirror !== undefined) {
+          return Effect.fail(
+            new CliUpdateError({
+              reason: `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
+            }),
+          );
+        }
+        if (githubToken === undefined) {
+          return Effect.fail(
+            new CliUpdateError({
+              reason: `No release archive was found for t3@${targetVersion}. If it's behind auth, run \`${retryCommand}\`.`,
+            }),
+          );
+        }
+        return Effect.fail(
+          new CliUpdateError({
+            reason: `No release archive was found for t3@${targetVersion}. Make sure the release exists and your GitHub token has access to ${CLI_RELEASE_REPOSITORY}.`,
+          }),
+        );
+      }),
+    );
+
   if (executableCurrent && serviceCurrent) {
+    const hotfix = yield* explainInstallFailure(stageHotfixRuntime(installInput));
+    if (hotfix !== undefined) {
+      if (foreground !== undefined) {
+        return yield* new CliUpdateError({
+          reason: `There is a newer build of ${targetVersion}. A server started by hand is running at ${foreground.origin} (pid ${foreground.pid}). Stop it and run \`t3 update\` again.`,
+        });
+      }
+      const outcome = yield* applyHotfix({
+        config: input.config,
+        baseDir: input.baseDir,
+        hotfix,
+        service,
+        restartService: serviceInstalled
+          ? yield* confirmServiceRestart(input.assumeYes)
+          : undefined,
+      });
+      progress.success(outcome);
+      return;
+    }
     yield* Console.log(
       serviceVersion !== undefined
         ? `t3 and its background service are already on ${targetVersion} (${targetChannel}).`
@@ -603,103 +830,10 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   );
   let restartService = false;
   if (serviceInstalled && !serviceCurrent) {
-    yield* Console.log(
-      "  A background service is installed for this T3 home. Restarting it interrupts anything running in it: agent turns, terminals, remote clients.",
-    );
-    if (input.assumeYes) {
-      restartService = true;
-    } else if (process.stdin.isTTY && process.stdout.isTTY) {
-      restartService = yield* Prompt.run(
-        Prompt.Confirm({
-          message: "Restart the background service once the download is verified?",
-          initial: true,
-        }),
-      ).pipe(Effect.catchTags({ QuitError: () => Effect.succeed(false) }));
-    } else {
-      yield* Console.log(
-        "  Not a terminal, so the service keeps running its current version. Rerun with --yes to restart it now, or run `t3 service restart` later.",
-      );
-    }
+    restartService = yield* confirmServiceRestart(input.assumeYes);
   }
 
-  const releaseBaseUrl =
-    mirror?.feedUrl ?? (environment[CLI_RELEASE_BASE_URL_ENV]?.trim() || undefined);
-  const runtime = yield* ensurePinnedRuntimeInstalled({
-    onProgress: progress.report,
-    baseDir: input.baseDir,
-    version: targetVersion,
-    fs,
-    path,
-    runner,
-    httpClient,
-    platform,
-    arch,
-    releaseBaseUrl,
-    githubToken: releaseBaseUrl === undefined ? githubToken : undefined,
-    requirePublishedRelease: mirror !== undefined,
-    validate: (runtime) =>
-      runStagedServicePreflight({
-        runner,
-        runtime,
-        targetVersion,
-        databasePath: input.databasePath,
-      }).pipe(
-        Effect.catchTags({
-          PinnedRuntimeInstallError: (error) =>
-            Effect.fail(
-              error.exitCode === undefined
-                ? error
-                : new PinnedRuntimePreflightBlockedError({
-                    version: targetVersion,
-                    reason: `t3@${targetVersion} could not confirm it supports this database (its check exited with code ${error.exitCode}), so t3 did not switch to it.`,
-                  }),
-            ),
-        }),
-      ),
-  }).pipe(
-    Effect.ensuring(Effect.sync(progress.finish)),
-    Effect.catchTags({
-      PinnedRuntimePreflightBlockedError: (error) =>
-        Effect.fail(new CliUpdateError({ reason: error.reason })),
-    }),
-    Effect.catchIf(
-      (error): error is PinnedRuntimeInstallError =>
-        isPinnedRuntimeInstallError(error) &&
-        releaseBaseUrl === undefined &&
-        githubToken !== undefined &&
-        error.downloadHost === "api.github.com" &&
-        (error.httpStatus === 401 || error.httpStatus === 403),
-      (error) =>
-        Effect.fail(
-          new CliUpdateError({
-            reason:
-              "GitHub rejected the provided token while downloading t3. Check `--github-token` (or GH_TOKEN / GITHUB_TOKEN).",
-            cause: error,
-          }),
-        ),
-    ),
-    Effect.catchIf(isUnpublishedRelease, () => {
-      if (mirror !== undefined) {
-        return Effect.fail(
-          new CliUpdateError({
-            reason: `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
-          }),
-        );
-      }
-      if (githubToken === undefined) {
-        return Effect.fail(
-          new CliUpdateError({
-            reason: `No release archive was found for t3@${targetVersion}. If it's behind auth, run \`${retryCommand}\`.`,
-          }),
-        );
-      }
-      return Effect.fail(
-        new CliUpdateError({
-          reason: `No release archive was found for t3@${targetVersion}. Make sure the release exists and your GitHub token has access to pingdotgg/t3code.`,
-        }),
-      );
-    }),
-  );
+  const runtime = yield* explainInstallFailure(ensurePinnedRuntimeInstalled(installInput));
 
   const launchedAs = (yield* HostProcess.IsExecutable) ? yield* resolveLauncherPath : undefined;
   const repointed = yield* repointLauncher({

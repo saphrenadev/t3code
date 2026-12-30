@@ -12,6 +12,35 @@ import { describe, expect, it } from "vite-plus/test";
 const launcherScript = (executable: string) =>
   `#!/bin/sh\nexec '${executable.replaceAll("'", "'\\''")}' "$@"\n`;
 
+/** Marks an unpacked runtime as this fork's; the installer downloads over anything else. */
+const writeForkIdentity = (target: string, version: string) =>
+  NodeFSP.writeFile(
+    NodePath.join(target, ".fork-identity"),
+    `{"version":"${version}","repository":"shardmods/t3code","archiveSha256":"${"0".repeat(64)}","peerSupport":true}\n`,
+  );
+
+/** install.sh with a throwaway key in place of the release key, and a signer for that key. */
+async function installerWithTestKey(root: string) {
+  const key = NodePath.join(root, "release-key");
+  NodeChildProcess.execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
+  const [type, publicKey] = (await NodeFSP.readFile(`${key}.pub`, "utf8")).split(" ");
+  const source = await NodeFSP.readFile(
+    NodePath.resolve(import.meta.dirname, "install.sh"),
+    "utf8",
+  );
+  const installer = NodePath.join(root, "install.sh");
+  await NodeFSP.writeFile(
+    installer,
+    source.replace(/^release_signers=.*$/m, `release_signers="t3-release ${type} ${publicKey}"`),
+  );
+  const sign = (message: string) =>
+    NodeChildProcess.execFileSync("ssh-keygen", ["-Y", "sign", "-n", "t3-release", "-f", key], {
+      input: message,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+  return { installer, sign };
+}
+
 const nightlies = Array.from({ length: 100 }, (_, index) => ({
   tag_name: `v1.2.4-nightly.20261020.${200 - index}`,
 }));
@@ -26,14 +55,19 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer chan
   ])("finds %s %s in minified releases after %i HTTP 504s", async (channel, version, failures) => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-index-"));
     const target = NodePath.join(root, "home/runtime/versions", version);
+    const { installer, sign } = await installerWithTestKey(root);
+    const sums = `${"0".repeat(64)}  t3-${version}-linux-${HostProcess.Architecture.defaultValue()}.tar.gz\n`;
+    const signature = sign(sums);
     const server = NodeHttp.createServer((request, response) => {
+      if (request.url === `/v${version}/SHA256SUMS`) return response.end(sums);
+      if (request.url === `/v${version}/SHA256SUMS.sig`) return response.end(signature);
       if (failures-- > 0) return response.writeHead(504).end();
       const url = new URL(request.url ?? "/", "http://fixture");
       const body =
-        url.pathname === "/pingdotgg/t3code/releases/latest" &&
+        url.pathname === "/shardmods/t3code/releases/latest" &&
         request.headers.accept === "application/json"
           ? { tag_name: "v1.2.3" }
-          : url.pathname === "/repos/pingdotgg/t3code/releases"
+          : url.pathname === "/repos/shardmods/t3code/releases"
             ? {
                 "1": nightlies,
                 "2": [{ tag_name: "v1.2.4-preview.20261019.50" }, { tag_name: "v1.2.3" }],
@@ -47,15 +81,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer chan
       await NodeFSP.mkdir(target, { recursive: true });
       await NodeFSP.writeFile(NodePath.join(target, ".install-complete"), `${version}\n`);
       await NodeFSP.writeFile(NodePath.join(target, "t3"), "#!/bin/sh\n", { mode: 0o755 });
+      await writeForkIdentity(target, version);
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
       const origin = `http://127.0.0.1:${address.port}`;
-      const source = await NodeFSP.readFile(
-        NodePath.resolve(import.meta.dirname, "install.sh"),
-        "utf8",
-      );
-      const installer = NodePath.join(root, "install.sh");
+      const source = await NodeFSP.readFile(installer, "utf8");
       await NodeFSP.writeFile(installer, source.replace(/https:\/\/(api\.)?github\.com/g, origin));
       const { code, output } = await new Promise<{ code: number | null; output: string }>(
         (resolve, reject) => {
@@ -99,9 +130,30 @@ async function installOver(input: {
   const target = NodePath.join(input.home, "runtime", "versions", "1.2.3");
   await NodeFSP.mkdir(target, { recursive: true });
   await NodeFSP.writeFile(NodePath.join(target, ".install-complete"), "1.2.3\n");
+  await writeForkIdentity(target, "1.2.3");
   const binary = input.script === "install.sh" ? "t3" : "t3.exe";
   await NodeFSP.writeFile(NodePath.join(target, binary), "", { mode: 0o755 });
-  const installer = NodePath.resolve(import.meta.dirname, input.script);
+  const fixture = await NodeFSP.mkdtemp(NodePath.join(input.home, ".installer-"));
+  let installer = NodePath.resolve(import.meta.dirname, input.script);
+  if (input.script === "install.sh") {
+    const signed = await installerWithTestKey(fixture);
+    installer = signed.installer;
+    const sums = `${"0".repeat(64)}  t3-1.2.3-linux-${HostProcess.Architecture.defaultValue()}.tar.gz\n`;
+    await NodeFSP.writeFile(NodePath.join(fixture, "SHA256SUMS"), sums);
+    await NodeFSP.writeFile(NodePath.join(fixture, "SHA256SUMS.sig"), signed.sign(sums));
+    // The command-link tests run synchronously. Serve only the signed cached release from disk.
+    const source = await NodeFSP.readFile(installer, "utf8");
+    await NodeFSP.writeFile(
+      installer,
+      source.replace(
+        "fetch() {",
+        `fetch() {
+  case "$1" in
+    */SHA256SUMS|*/SHA256SUMS.sig) cat "$FIXTURE/\${1##*/}" > "$2"; return ;;
+  esac`,
+      ),
+    );
+  }
   const [command, args] =
     input.script === "install.sh"
       ? ["sh", [installer]]
@@ -116,9 +168,11 @@ async function installOver(input: {
       T3CODE_HOME: input.home,
       T3CODE_INSTALL_BIN_DIR: input.binDir,
       T3CODE_RELEASE_BASE_URL: "http://127.0.0.1:9",
+      FIXTURE: fixture,
       ...input.env,
     },
   });
+  await NodeFSP.rm(fixture, { recursive: true, force: true });
   return { code: result.status, output: `${result.stdout}${result.stderr}`, target };
 }
 
@@ -435,13 +489,17 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "win32")("install.ps1 t3
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer archive", () => {
   it.each([
     ...["home\\data", "home\ndata"].flatMap((homeName) =>
-      [true, false].map((validChecksum) => ({ homeName, validChecksum, cache: "empty" })),
+      ["none", "checksum"].map((tampered) => ({ homeName, tampered, cache: "empty" })),
     ),
-    { homeName: "home", validChecksum: true, cache: "missing binary" },
-    { homeName: "home", validChecksum: true, cache: "non-executable binary" },
+    { homeName: "home", tampered: "none", cache: "missing binary" },
+    { homeName: "home", tampered: "none", cache: "non-executable binary" },
+    { homeName: "home", tampered: "none", cache: "official build" },
+    { homeName: "home", tampered: "signature", cache: "empty" },
+    { homeName: "home", tampered: "signature", cache: "official build" },
   ])(
-    "installs with $cache in $homeName and valid checksum $validChecksum",
-    async ({ homeName, validChecksum, cache }) => {
+    "installs with $cache in $homeName and tampered $tampered",
+    async ({ homeName, tampered, cache }) => {
+      const validChecksum = tampered !== "checksum";
       const availableTools = ["sha256sum", "shasum"].filter(
         (tool) =>
           NodeChildProcess.spawnSync("sh", ["-c", 'command -v "$1"', "sh", tool]).status === 0,
@@ -463,6 +521,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer arch
             "tar",
             "gzip",
             "cut",
+            "awk",
             "cat",
             "curl",
             "grep",
@@ -473,6 +532,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer arch
             "ln",
             "chmod",
             "sed",
+            "ssh-keygen",
             checksumTool,
           ]) {
             const executable = NodeChildProcess.execFileSync(
@@ -485,13 +545,18 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer arch
           await NodeFSP.mkdir(NodePath.join(root, stem));
           await NodeFSP.writeFile(
             NodePath.join(root, stem, "t3"),
-            "#!/bin/sh\necho 't3 v1.2.3'\n",
+            // Stands in for the executable's one-step exchange.
+            `#!/bin/sh\nif [ "$1" = __swap-runtime ]; then if [ ! -e "$3" ]; then mv "$2" "$3"; exit; fi; mv "$2" "$2.new" && mv "$3" "$2" && mv "$2.new" "$3"; exit; fi\necho 't3 v1.2.3'\n`,
             { mode: 0o755 },
           );
           if (cache !== "empty") {
             const cached = NodePath.join(home, "runtime", "versions", version);
             await NodeFSP.mkdir(cached, { recursive: true });
             await NodeFSP.writeFile(NodePath.join(cached, ".install-complete"), `${version}\n`);
+            if (cache === "official build")
+              await NodeFSP.writeFile(NodePath.join(cached, "t3"), "#!/bin/sh\necho official\n", {
+                mode: 0o755,
+              });
             if (cache === "non-executable binary")
               await NodeFSP.writeFile(NodePath.join(cached, "t3"), "#!/bin/sh\n", {
                 mode: 0o644,
@@ -501,33 +566,29 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer arch
           NodeChildProcess.execFileSync("tar", ["-czf", archivePath, "-C", root, stem]);
           const archive = await NodeFSP.readFile(archivePath);
           const digest = NodeCrypto.createHash("sha256").update(archive).digest("hex");
+          const { installer, sign } = await installerWithTestKey(root);
+          const checksums = `${validChecksum ? digest : "0".repeat(64)}  ${archiveName}\n`;
+          const signature = sign(tampered === "signature" ? "other checksums\n" : checksums);
           server.on("request", (request, response) => {
-            response.end(
-              request.url?.endsWith("/SHA256SUMS")
-                ? `${validChecksum ? digest : "0".repeat(64)}  ${archiveName}\n`
-                : archive,
-            );
+            if (request.url?.endsWith("/SHA256SUMS.sig")) response.end(signature);
+            else response.end(request.url?.endsWith("/SHA256SUMS") ? checksums : archive);
           });
           await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
           const address = server.address();
           if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
           const { code, output } = await new Promise<{ code: number | null; output: string }>(
             (resolve, reject) => {
-              const child = NodeChildProcess.spawn(
-                "sh",
-                [NodePath.resolve(import.meta.dirname, "install.sh")],
-                {
-                  env: {
-                    ...process.env,
-                    PATH: tools,
-                    T3CODE_VERSION: version,
-                    T3CODE_HOME: home,
-                    T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
-                    T3CODE_RELEASE_BASE_URL: `http://127.0.0.1:${address.port}`,
-                  },
-                  stdio: ["ignore", "pipe", "pipe"],
+              const child = NodeChildProcess.spawn("sh", [installer], {
+                env: {
+                  ...process.env,
+                  PATH: tools,
+                  T3CODE_VERSION: version,
+                  T3CODE_HOME: home,
+                  T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
+                  T3CODE_RELEASE_BASE_URL: `http://127.0.0.1:${address.port}`,
                 },
-              );
+                stdio: ["ignore", "pipe", "pipe"],
+              });
               let output = "";
               child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
               child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
@@ -536,7 +597,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer arch
             },
           );
           const versions = NodePath.join(home, "runtime/versions");
-          if (validChecksum) {
+          if (tampered === "none") {
             expect(code, `${checksumTool}: ${output}`).toBe(0);
             expect(
               await NodeFSP.readFile(NodePath.join(versions, version, ".install-complete"), "utf8"),
@@ -546,11 +607,24 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer arch
                 encoding: "utf8",
               }).trim(),
             ).toBe("t3 v1.2.3");
+            expect(
+              JSON.parse(
+                await NodeFSP.readFile(NodePath.join(versions, version, ".fork-identity"), "utf8"),
+              ),
+            ).toEqual({
+              version,
+              repository: "shardmods/t3code",
+              archiveSha256: digest,
+              peerSupport: true,
+            });
+            expect(await NodeFSP.readdir(versions)).toEqual([version]);
           } else {
             expect(code).not.toBe(0);
-            expect(output).toContain("checksum mismatch");
+            expect(output).toContain(
+              tampered === "checksum" ? "checksum mismatch" : "signature of 1.2.3 is not valid",
+            );
             expect(output).not.toContain("Installed T3 Code");
-            expect(await NodeFSP.readdir(versions)).toEqual([]);
+            expect(await NodeFSP.readdir(versions)).toEqual(cache === "empty" ? [] : [version]);
           }
         } finally {
           server.closeAllConnections();

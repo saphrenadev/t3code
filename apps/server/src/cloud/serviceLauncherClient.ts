@@ -125,7 +125,9 @@ export class ServiceLauncherClient extends Context.Service<
     /** The supervising launcher's protocol. A remote update never replaces the launcher,
         so it can be older than this runtime's own. */
     readonly protocol: SupportedLauncherProtocol | undefined;
+    readonly supportsHotfix?: boolean;
     readonly requestUpdate: (input: {
+      readonly hotfix?: { readonly from: string; readonly to: string };
       readonly targetVersion: string;
       readonly dbPath: string;
     }) => Effect.Effect<string, ServiceLauncherClientError | ServiceLauncherRejectedError>;
@@ -454,9 +456,25 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
       }),
     );
 
-  const requestUpdate = (input: { readonly targetVersion: string; readonly dbPath: string }) =>
-    exchange(
-      { type: "request-update", ...input },
+  const requestUpdate: ServiceLauncherClient["Service"]["requestUpdate"] = (input) => {
+    if (input.hotfix && context?.launcherVersion === undefined) {
+      return Effect.fail(
+        new ServiceLauncherRejectedError({
+          targetVersion: input.targetVersion,
+          reason:
+            "The running launcher cannot apply same-version builds. Install and restart the fork service first.",
+        }),
+      );
+    }
+    return exchange(
+      input.hotfix
+        ? {
+            type: "request-hotfix-update",
+            targetVersion: input.targetVersion,
+            from: input.hotfix.from,
+            to: input.hotfix.to,
+          }
+        : { type: "request-update", targetVersion: input.targetVersion, dbPath: input.dbPath },
       (reply) => reply.type === "update-accepted" || reply.type === "update-rejected",
     ).pipe(
       Effect.flatMap((reply) =>
@@ -472,46 +490,55 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
             : Effect.die("service launcher returned an impossible update response"),
       ),
     );
+  };
 
   const pending = context?.update?.status === "pending" ? context.update : undefined;
   const outcome =
     context?.update === undefined || context.update.status === "pending"
       ? undefined
       : context.update;
+  const hotfixId = context?.hotfixId;
   const prepareTrial = (input: { readonly baseDir: string }) =>
-    pending !== undefined
-      ? Effect.andThen(
-          keepOomdWatch,
-          exchange(
-            { type: "prepared", updateId: pending.id },
-            (reply) => reply.type === "committed" && reply.updateId === pending.id,
-          ).pipe(
-            Effect.flatMap((reply) =>
-              reply.type !== "committed"
-                ? Effect.die("service launcher returned an impossible prepared response")
-                : repointLaunchers({
-                    baseDir: input.baseDir,
-                    targetVersion: pending.targetVersion,
-                  }).pipe(
-                    Effect.provideService(FileSystem.FileSystem, fs),
-                    Effect.provideService(Path.Path, path),
-                    Effect.provideService(HostProcess.Environment, environment),
-                    Effect.provideService(HostProcess.Platform, platform),
-                    Effect.as({
-                      id: pending.id,
-                      fromVersion: pending.fromVersion,
+    hotfixId !== undefined
+      ? // The version does not change, so neither do the `t3` launchers.
+        exchange(
+          { type: "prepared", updateId: hotfixId },
+          (reply) => reply.type === "committed" && reply.updateId === hotfixId,
+        ).pipe(Effect.as(outcome))
+      : pending !== undefined
+        ? Effect.andThen(
+            keepOomdWatch,
+            exchange(
+              { type: "prepared", updateId: pending.id },
+              (reply) => reply.type === "committed" && reply.updateId === pending.id,
+            ).pipe(
+              Effect.flatMap((reply) =>
+                reply.type !== "committed"
+                  ? Effect.die("service launcher returned an impossible prepared response")
+                  : repointLaunchers({
+                      baseDir: input.baseDir,
                       targetVersion: pending.targetVersion,
-                      status: "committed" as const,
-                    }),
-                  ),
+                    }).pipe(
+                      Effect.provideService(FileSystem.FileSystem, fs),
+                      Effect.provideService(Path.Path, path),
+                      Effect.provideService(HostProcess.Environment, environment),
+                      Effect.provideService(HostProcess.Platform, platform),
+                      Effect.as({
+                        id: pending.id,
+                        fromVersion: pending.fromVersion,
+                        targetVersion: pending.targetVersion,
+                        status: "committed" as const,
+                      }),
+                    ),
+              ),
             ),
-          ),
-        )
-      : Effect.succeed(outcome);
+          )
+        : Effect.succeed(outcome);
 
   return ServiceLauncherClient.of({
     managed,
     protocol: context?.protocol,
+    supportsHotfix: context?.launcherVersion !== undefined,
     requestUpdate,
     prepareTrial,
   });
@@ -528,14 +555,15 @@ export const layerReportTrialMigrations = Layer.effectDiscard(
   Effect.gen(function* () {
     const { host, context } = yield* resolveStartup();
     const pending = context?.update?.status === "pending" ? context.update : undefined;
-    if (pending === undefined) return;
+    const updateId = context?.hotfixId ?? pending?.id;
+    if (updateId === undefined) return;
     const migration = yield* DatabaseMigrationProgress.DatabaseMigrationProgress;
     yield* Ref.get(migration.current).pipe(
       Effect.flatMap((step) =>
         step === null
           ? Effect.void
           : // A closed channel reaches the callback instead of throwing.
-            Effect.sync(() => host.send({ type: "migrating", updateId: pending.id }, () => {})),
+            Effect.sync(() => host.send({ type: "migrating", updateId }, () => {})),
       ),
       Effect.repeat(Schedule.spaced(MIGRATING_REPORT_INTERVAL)),
       Effect.forkScoped,

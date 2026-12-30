@@ -1,8 +1,8 @@
 #!/bin/sh
-# Installs the T3 Code CLI from a GitHub Release archive. Needs only sh, tar,
+# Installs the T3 Code CLI from a GitHub Release archive. Needs only sh, tar, ssh-keygen,
 # sha256sum or shasum, and curl or wget; no Node, npm, or compiler.
 #
-#   curl -fsSL https://t3.codes/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/shardmods/t3code/peer-msg/scripts/install.sh | T3CODE_CHANNEL=nightly sh
 #
 # Environment:
 #   T3CODE_CHANNEL           release train to follow: stable, nightly, or preview
@@ -17,7 +17,9 @@
 # instead of fetching the release again.
 set -eu
 
-repo="pingdotgg/t3code"
+repo="shardmods/t3code"
+# The keys that may sign a release's checksums. apps/server/src/cloud/releaseSignature.ts has the same list.
+release_signers="t3-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHcPNeMgjI0c4733P3h+E8gTragSUHhQc0GpeEOIBkcX"
 base_url="${T3CODE_RELEASE_BASE_URL:-https://github.com/${repo}/releases/download}"
 t3_home="${T3CODE_HOME:-$HOME/.t3}"
 # A quoted value or a service file leaves `~` for us to expand, as the server does.
@@ -176,6 +178,7 @@ if [ "${platform}-${arch}" = darwin-x64 ]; then
   fail "there is no t3 CLI for Intel Macs. Install the desktop app from https://t3.codes/download, or run a server from source: https://github.com/${repo}/blob/main/docs/user/install.md#intel-macs"
 fi
 command -v tar >/dev/null 2>&1 || fail "tar is required"
+command -v ssh-keygen >/dev/null 2>&1 || fail "ssh-keygen is required to check the release signature; install OpenSSH"
 if command -v sha256sum >/dev/null 2>&1; then
   checksum() { sha256sum < "$1" | cut -d' ' -f1; }
 elif command -v shasum >/dev/null 2>&1; then
@@ -261,29 +264,41 @@ archive="${stem}.tar.gz"
 versions_dir="${t3_home}/runtime/versions"
 target_dir="${versions_dir}/${version}"
 
+complete=false
 if [ -f "${target_dir}/t3" ] && [ -x "${target_dir}/t3" ] &&
-  [ -f "${target_dir}/.install-complete" ] && [ "$(cat "${target_dir}/.install-complete")" = "$version" ]; then
-  step "Version ${version} is already downloaded."
-else
-  mkdir -p "$versions_dir"
-  staging="$(mktemp -d "${versions_dir}/.staging-XXXXXX")"
-  download_pid=
-  trap '[ -z "$download_pid" ] || { kill "$download_pid" 2>/dev/null || true; wait "$download_pid" 2>/dev/null || true; }; rm -rf "$staging"' EXIT
-  trap 'printf "\n" >&2; exit 130' INT
-  trap 'printf "\n" >&2; exit 143' TERM
+  [ -f "${target_dir}/.install-complete" ] && [ "$(cat "${target_dir}/.install-complete")" = "$version" ]; then complete=true; fi
+mkdir -p "$versions_dir"
+staging="$(mktemp -d "${versions_dir}/.staging-XXXXXX")"
+download_pid=
+trap '[ -z "$download_pid" ] || { kill "$download_pid" 2>/dev/null || true; wait "$download_pid" 2>/dev/null || true; }; rm -rf "$staging"' EXIT
+trap 'printf "\n" >&2; exit 130' INT
+trap 'printf "\n" >&2; exit 143' TERM
 
-  if "$interactive"; then printf '\r\033[2K' >&2; fi
-  printf '  %sInstalling%s T3 Code %s%s%s\n\n' "$muted" "$reset" "$bold" "$version" "$reset" >&2
-  step "Downloading..."
-  fetch_status=0
-  fetch "${base_url}/v${version}/SHA256SUMS" "${staging}/SHA256SUMS" || fetch_status=$?
-  if [ "$fetch_status" -eq 44 ]; then
-    fail "t3 ${version} has no release archive for ${platform}-${arch}; releases before the self-contained CLI can only be installed with \`npm install -g t3@${version}\`"
-  elif [ "$fetch_status" -ne 0 ]; then
-    fail "could not download the release checksums"
-  fi
-  expected="$(grep " \*\{0,1\}${archive}\$" "${staging}/SHA256SUMS" | cut -d' ' -f1)"
-  [ -n "$expected" ] || fail "t3 ${version} has no release archive for ${platform}-${arch}"
+if "$interactive"; then printf '\r\033[2K' >&2; fi
+printf '  %sInstalling%s T3 Code %s%s%s\n\n' "$muted" "$reset" "$bold" "$version" "$reset" >&2
+step "Downloading..."
+fetch_status=0
+fetch "${base_url}/v${version}/SHA256SUMS" "${staging}/SHA256SUMS" || fetch_status=$?
+if [ "$fetch_status" -eq 44 ]; then
+  fail "t3 ${version} has no release archive for ${platform}-${arch}; releases before the self-contained CLI can only be installed with \`npm install -g t3@${version}\`"
+elif [ "$fetch_status" -ne 0 ]; then
+  fail "could not download the release checksums"
+fi
+fetch "${base_url}/v${version}/SHA256SUMS.sig" "${staging}/SHA256SUMS.sig" || fail "could not download the release signature"
+printf '%s\n' "$release_signers" > "${staging}/.release-signers"
+ssh-keygen -Y verify -f "${staging}/.release-signers" -I t3-release -n t3-release \
+  -s "${staging}/SHA256SUMS.sig" < "${staging}/SHA256SUMS" >/dev/null 2>&1 ||
+  fail "the release signature of ${version} is not valid"
+expected="$(awk -v n="$archive" '$2==n || $2=="*"n {print $1}' "${staging}/SHA256SUMS")"
+[ -n "$expected" ] || fail "t3 ${version} has no release archive for ${platform}-${arch}"
+case "$expected" in *[!0-9a-f]*) fail "invalid checksum for ${archive}" ;; esac
+[ "${#expected}" -eq 64 ] || fail "invalid checksum for ${archive}"
+identity="$(printf '{"version":"%s","repository":"%s","archiveSha256":"%s","peerSupport":true}' "$version" "$repo" "$expected")"
+if "$complete" && [ "$(cat "${target_dir}/.fork-identity" 2>/dev/null || true)" = "$identity" ]; then
+  step "Version ${version} is already downloaded."
+elif "$complete" && [ -s "${target_dir}/.fork-identity" ]; then
+  fail "a different build of ${version} is installed. Run 't3 update' so the service can try it and roll back if needed."
+else
   download "${base_url}/v${version}/${archive}" "${staging}/${archive}" || fail "could not download ${archive}"
 
   step "Verifying the download..."
@@ -292,16 +307,18 @@ else
 
   step "Extracting T3 Code..."
   tar -xzf "${staging}/${archive}" -C "$staging" --strip-components=1
-  rm -f "${staging}/${archive}" "${staging}/SHA256SUMS"
+  rm -f "${staging}/${archive}" "${staging}/SHA256SUMS" "${staging}/SHA256SUMS.sig" "${staging}/.release-signers"
   "${staging}/t3" --version >/dev/null || fail "the downloaded executable does not run"
+  printf '%s\n' "$identity" > "${staging}/.fork-identity"
   printf '%s\n' "$version" > "${staging}/.install-complete"
 
-  rm -rf "$target_dir"
-  mv "$staging" "$target_dir"
-  # When a concurrent install published first, mv moved this copy inside it; keep only theirs.
-  rm -rf "${target_dir}/${staging##*/}"
-  trap - EXIT
+  # The executable checks for a pending service update under the same lock as the launcher.
+  # A stock runtime is exchanged atomically. A parallel installer can win only with the same build.
+  "${staging}/t3" __swap-runtime "$staging" "$target_dir" ||
+    fail "could not install the verified build of ${version}. Check the service status and retry."
 fi
+rm -rf "$staging"
+trap - EXIT
 
 step "Setting up the t3 command..."
 mkdir -p "$bin_dir"

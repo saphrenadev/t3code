@@ -43,6 +43,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { forkParked } from "../serverActivation.ts";
 import {
   ensurePinnedRuntimeInstalled,
+  stageHotfixRuntime,
   isUnpublishedRelease,
   pinnedRuntimePaths,
   PinnedRuntimePreflightBlockedError,
@@ -206,6 +207,9 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       databaseMigration: () => databaseMigrationHead(serverConfig.dbPath),
     });
 
+  // A version can receive several signed rebuilds in one day. Remember the digest we
+  // actually staged, and allow another manifest check for that same version.
+  let staged: { readonly version: string; readonly archiveSha256?: string } | undefined;
   const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
     "cloud.server_self_update.update",
   )(function* (input, reportProgress = () => Effect.void, onHandoffAccepted = () => Effect.void) {
@@ -252,7 +256,10 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
 
     return yield* Effect.gen(function* () {
       yield* reportProgress("downloading");
-      const paths = yield* ensurePinnedRuntimeInstalled({
+      const sameVersion = targetVersion === packageJson.version;
+      if (sameVersion && !launcher.supportsHotfix)
+        return yield* failWith("Install and restart the fork service before updating this build.");
+      const install: Parameters<typeof ensurePinnedRuntimeInstalled>[0] = {
         baseDir: serverConfig.baseDir,
         version: targetVersion,
         fs,
@@ -262,7 +269,6 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         platform,
         arch,
         releaseBaseUrl,
-        requirePublishedRelease: mirror !== undefined,
         validate: (runtime) =>
           runStagedServicePreflight({
             runner,
@@ -271,7 +277,31 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             databasePath: serverConfig.dbPath,
             launcherProtocol,
           }),
-      }).pipe(
+      };
+      const prepared = yield* (
+        sameVersion
+          ? stageHotfixRuntime(install).pipe(
+              Effect.map((hotfix) => ({
+                hotfix,
+                runtimePath:
+                  hotfix === undefined
+                    ? undefined
+                    : path.join(
+                        serverConfig.baseDir,
+                        "runtime",
+                        "versions",
+                        hotfix.directory,
+                        "t3",
+                      ),
+              })),
+            )
+          : ensurePinnedRuntimeInstalled(install).pipe(
+              Effect.map((paths) => ({
+                hotfix: undefined,
+                runtimePath: paths.entryPath,
+              })),
+            )
+      ).pipe(
         Effect.mapError((error) => {
           if (error._tag === "PinnedRuntimePreflightBlockedError") {
             return failWith(error.reason, error);
@@ -279,6 +309,14 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
           if (mirror !== undefined && isUnpublishedRelease(error)) {
             return failWith(
               `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
+              error,
+            );
+          }
+          // Annotated, so it does not narrow `error` below.
+          const unpublished: boolean = isUnpublishedRelease(error);
+          if (unpublished) {
+            return failWith(
+              `t3@${targetVersion} is not published for this fork yet. Update again once the next build is out, or run \`t3 update\` on the server machine.`,
               error,
             );
           }
@@ -296,34 +334,55 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       );
 
       if (stageOnly) {
+        if (
+          prepared.runtimePath !== undefined &&
+          (staged?.version !== targetVersion || staged.archiveSha256 !== prepared.hotfix?.to)
+        ) {
+          staged = {
+            version: targetVersion,
+            ...(prepared.hotfix === undefined ? {} : { archiveSha256: prepared.hotfix.to }),
+          };
+          yield* Effect.logInfo("Server update ready to install.", { targetVersion });
+        }
         return { targetVersion, method: "boot-service" as const };
       }
+      if (prepared.runtimePath === undefined)
+        return yield* failWith(`t3@${targetVersion} already has the latest published build.`);
       yield* reportProgress("installing");
       const updateId = yield* Effect.uninterruptible(
-        launcher.requestUpdate({ targetVersion, dbPath: serverConfig.dbPath }).pipe(
-          Effect.mapError((error) =>
-            failWith(
-              error._tag === "ServiceLauncherRejectedError"
-                ? error.reason
-                : "Could not ask the service launcher to activate the prepared update.",
-              error,
+        launcher
+          .requestUpdate({
+            targetVersion,
+            dbPath: serverConfig.dbPath,
+            ...(prepared.hotfix === undefined ? {} : { hotfix: prepared.hotfix }),
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              failWith(
+                error._tag === "ServiceLauncherRejectedError"
+                  ? error.reason
+                  : "Could not ask the service launcher to activate the prepared update.",
+                error,
+              ),
             ),
+            // The launcher stops this server next; one from before its serving lock holds nothing
+            // until the new server starts, so this marker is what an SSH launch waits on.
+            Effect.tap(() =>
+              DesktopUpdateMarker.publish(
+                path.join(serverConfig.baseDir, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE),
+              ).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.ignore({ log: true }),
+              ),
+            ),
+            Effect.tap(() => onHandoffAccepted()),
           ),
-          // The launcher stops this server next; one from before its serving lock holds nothing
-          // until the new server starts, so this marker is what an SSH launch waits on.
-          Effect.tap(() =>
-            DesktopUpdateMarker.publish(
-              path.join(serverConfig.baseDir, "runtime", DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE),
-            ).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.ignore({ log: true })),
-          ),
-          Effect.tap(() => onHandoffAccepted()),
-        ),
       );
 
       yield* Effect.logInfo("Server update prepared; handing off to the service launcher.", {
         updateId,
         targetVersion,
-        runtimePath: paths.entryPath,
+        runtimePath: prepared.runtimePath,
       });
       return { targetVersion, method: "boot-service" as const, updateId };
     }).pipe(Effect.onError(() => (stageOnly ? Effect.void : Ref.set(installing, false))));
@@ -337,7 +396,6 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     channel !== "preview" &&
     managedUpdateRefusal(policy.document, channel) === undefined
   ) {
-    let staged: string | undefined;
     // A refused runtime is deleted, so staging it again would download it every hour.
     let refused: string | undefined;
     // Releases from before `untilRestart` do not say whether a refusal lasts. They check the
@@ -363,14 +421,16 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       if (
         !isExactServiceVersion(targetVersion) ||
         targetVersion === refused ||
-        compareExactServiceVersions(targetVersion, staged ?? packageJson.version) <= 0
+        compareExactServiceVersions(targetVersion, staged?.version ?? packageJson.version) < 0 ||
+        (targetVersion === staged?.version && targetVersion !== packageJson.version) ||
+        (targetVersion === packageJson.version && !launcher.supportsHotfix)
       )
         return;
       yield* update({ targetVersion, stageOnly: true }).pipe(
         Effect.tapError((error) =>
           Effect.gen(function* () {
             if (!isPreflightBlocked(error.cause)) return;
-            refused = targetVersion;
+            if (targetVersion !== packageJson.version) refused = targetVersion;
             if (!(error.cause.untilRestart ?? (yield* launcherRefusesUntilRestart))) return;
             yield* SubscriptionRef.update(refusedUpdates, (refusals) =>
               [...refusals, { targetVersion, reason: error.reason }].slice(-MAX_REFUSED_UPDATES),
@@ -378,11 +438,13 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
           }),
         ),
       );
-      staged = targetVersion;
-      yield* Effect.logInfo("Server update ready to install.", { targetVersion });
       // A long-running nightly service can see many releases between restarts.
-      if (!(yield* Ref.get(installing))) {
-        yield* pruneRuntimes({ baseDir: serverConfig.baseDir, managed: true, staged });
+      if (staged !== undefined && !(yield* Ref.get(installing))) {
+        yield* pruneRuntimes({
+          baseDir: serverConfig.baseDir,
+          managed: true,
+          staged: staged.version,
+        });
       }
     });
     yield* forkParked(
