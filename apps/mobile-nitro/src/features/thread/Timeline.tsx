@@ -872,6 +872,15 @@ const UserMessage = memo(function UserMessage(props: {
           >
             {m(msg("Sent by T3 Code"))}
           </Text>
+        ) : presentation.peerName !== undefined ? (
+          <Text
+            fontSize={11}
+            fontWeight="medium"
+            color={theme.muted}
+            layout={USER_ATTRIBUTION_LAYOUT}
+          >
+            {m(msg`${{ name: presentation.peerName }}'s agent`)}
+          </Text>
         ) : presentation.attribution === "guest" ? (
           <GuestMessageName name={presentation.guestName ?? m(msg("Guest"))} />
         ) : null}

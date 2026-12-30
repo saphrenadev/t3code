@@ -10,6 +10,7 @@ import type {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2IdleCompaction,
+  OrchestrationV2LinkedSender,
   OrchestrationV2TurnItem,
   OrchestrationV2UserMessageInputIntent,
 } from "@t3tools/contracts/orchestrationV2";
@@ -147,12 +148,15 @@ export function resolveUserMessagePresentation(message: {
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId | undefined;
   readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
+  readonly linkedSender?: Pick<OrchestrationV2LinkedSender, "peerOwner"> | undefined;
 }): {
   readonly text: string;
   readonly attribution: "automation" | "agent" | "t3code" | "guest" | null;
   readonly scheduledTaskId: ScheduledTaskId | undefined;
   /** Set when `attribution` is "guest". */
   readonly guestName?: string;
+  /** Whose agent sent it, when `attribution` is "agent" and it was someone else's. */
+  readonly peerName?: string;
 } {
   if (message.role !== "user") {
     return { text: message.text, attribution: null, scheduledTaskId: undefined };
@@ -165,6 +169,19 @@ export function resolveUserMessagePresentation(message: {
       attribution: "guest",
       scheduledTaskId: undefined,
       guestName: guest.name,
+    };
+  }
+  const peer = message.linkedSender?.peerOwner;
+  if (peer !== undefined) {
+    // The stored text names the sender for clients that show no label.
+    const senderLine = `[From ${peer.label}]\n\n`;
+    return {
+      text: message.text.startsWith(senderLine)
+        ? message.text.slice(senderLine.length)
+        : message.text,
+      attribution: "agent",
+      scheduledTaskId: undefined,
+      peerName: peer.label,
     };
   }
   if (message.scheduledTaskId !== undefined) {

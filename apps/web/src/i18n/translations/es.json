@@ -5315,6 +5315,7 @@
   "071df873d735b899": "Agente",
   "a15d535be88d2ed9": "La instantánea es demasiado grande para copiarla.",
   "dfcaa7a8efd41b6e": "Tú",
+  "a00f498285a4db3d": ["Agente de ", ["name"]],
   "62ded9fcbceb5b7b": [["name"], " (invitado)"],
   "2f61fd8d7d7dc60d": "Esperando a que el agente lea esto. Lee las redirecciones entre pasos, cuando termina un comando en ejecución.",
   "c200964be0b383bb": "Se detuvo antes de que el agente confirmara la lectura. Es posible que el mensaje no se haya entregado.",

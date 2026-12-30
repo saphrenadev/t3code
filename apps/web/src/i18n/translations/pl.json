@@ -5862,6 +5862,7 @@
   "071df873d735b899": "Agent",
   "a15d535be88d2ed9": "Migawka jest za duża, aby ją skopiować.",
   "dfcaa7a8efd41b6e": "Ty",
+  "a00f498285a4db3d": ["Agent użytkownika ", ["name"]],
   "62ded9fcbceb5b7b": [["name"], " (gość)"],
   "2f61fd8d7d7dc60d": "Czeka na odczytanie przez agenta. Agent czyta sterowania między krokami, po zakończeniu działającego polecenia.",
   "c200964be0b383bb": "Zatrzymano, zanim agent potwierdził odczytanie. Wiadomość mogła nie zostać dostarczona.",

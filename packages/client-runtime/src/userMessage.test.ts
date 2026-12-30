@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { GuestMessageId } from "@t3tools/contracts/baseSchemas";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
+import { PeerId } from "@t3tools/contracts/peerMessage";
 
 import { resolveUserMessageFileCards, resolveUserMessagePresentation } from "./userMessage.ts";
 
@@ -90,5 +91,25 @@ describe("resolveUserMessagePresentation", () => {
         },
       }),
     ).toEqual({ text: "Why?", attribution: "guest", scheduledTaskId: undefined, guestName: "Sam" });
+  });
+
+  it("names whose agent sent a peer's message, once", () => {
+    const peer = {
+      role: "user",
+      createdBy: "agent",
+      creationSource: "web",
+      linkedSender: { peerOwner: { peerId: PeerId.make("n"), label: "Nathaniel", hopCount: 0 } },
+    } as const;
+    expect(
+      resolveUserMessagePresentation({
+        ...peer,
+        text: "[From Nathaniel]\n\n[Triggered by schedule task: x]\n\nHi",
+      }),
+    ).toEqual({
+      text: "[Triggered by schedule task: x]\n\nHi",
+      attribution: "agent",
+      scheduledTaskId: undefined,
+      peerName: "Nathaniel",
+    });
   });
 });

@@ -2974,7 +2974,11 @@ function renderFeedEntry(
                 <AgentMessageFoldHeader
                   environmentId={senderRef?.environmentId ?? props.environmentId}
                   senderThreadId={senderRef?.threadId}
-                  {...(message.linkedSender ? { senderTitle: message.linkedSender.title } : {})}
+                  {...(presentation.peerName !== undefined
+                    ? { senderTitle: m(msg`${{ name: presentation.peerName }}'s agent`) }
+                    : message.linkedSender
+                      ? { senderTitle: message.linkedSender.title }
+                      : {})}
                   summary={composerFileLinksToPlainText(
                     replaceComposerContextReferences(renderedText, (ref) => ref.label)
                       .split(/\r?\n/)

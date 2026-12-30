@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ComposerContextId, type ResponseContextRecord } from "@t3tools/contracts/composerContext";
 import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
+import { PeerId } from "@t3tools/contracts/peerMessage";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { type LegendListRef } from "@legendapp/list/react";
@@ -1903,6 +1904,31 @@ const SENDER_THREAD_ID = ThreadId.make("thread-sender");
 const AGENT_MESSAGE = "Review finished\n\nThe migration drops the index before backfilling it.";
 
 describe("MessagesTimeline agent messages", () => {
+  it("names whose agent sent a message from someone else's T3 Code, with no thread to open", async () => {
+    setup();
+    const onOpenThread = vi.fn();
+    await using screen = await renderTimeline(
+      [
+        message("[From Nathaniel]\n\nHow far along is the parser?", {
+          createdBy: "agent",
+          linkedSender: {
+            environmentId: EnvironmentId.make("peer-owner:n"),
+            threadId: ThreadId.make("peer-message:n:none"),
+            title: "Nathaniel",
+            peerOwner: { peerId: PeerId.make("n"), label: "Nathaniel", hopCount: 0 },
+          },
+        }),
+      ],
+      { onOpenThread },
+    );
+    expect(screen.text()).toContain("Nathaniel's agent");
+    expect(screen.text()).not.toContain("[From Nathaniel]");
+    const row = screen.button("How far along");
+    await click(row);
+    expect(onOpenThread).not.toHaveBeenCalled();
+    expect(screen.text()).toContain("How far along is the parser?");
+  });
+
   it("folds a message from another agent into a one-line preview", async () => {
     setup();
     const onOpenThread = vi.fn();

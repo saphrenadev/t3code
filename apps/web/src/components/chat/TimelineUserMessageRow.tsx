@@ -642,7 +642,9 @@ export function FoldedMessageHeader(props: {
   const icon = <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />;
   const labelClassName = cn(
     "shrink-0 text-muted-foreground",
-    props.fitLabel !== true && "max-w-1/2 truncate",
+    props.fitLabel !== true
+      ? "max-w-1/2 truncate"
+      : "max-w-[calc(100%-3rem)] whitespace-normal [overflow-wrap:anywhere]",
   );
   const labelDirection = props.fitLabel === true ? undefined : textDirection(props.label);
   const toggle = (
@@ -754,9 +756,14 @@ function UserTimelineRow({
   const [expanded, setExpanded] = useState(false);
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   const canOpenThreads = use(SideThreadsOpenContext);
+  const senderThreadTitle = useThreadTitle(
+    folded && canOpenThreads ? senderRef : null,
+    ctx.activeThreadEnvironmentId,
+  );
   const senderTitle =
-    useThreadTitle(folded && canOpenThreads ? senderRef : null, ctx.activeThreadEnvironmentId) ||
-    sender?.title?.trim();
+    userMessage.peerName === undefined
+      ? senderThreadTitle || sender?.title?.trim()
+      : gt`${{ name: userMessage.peerName }}'s agent`;
   const senderLabel =
     senderTitle || gt({ context: "sender of a message from another agent" })`Agent`;
   const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
@@ -1256,8 +1263,8 @@ function UserTimelineRow({
           <FoldedMessageHeader
             icon={MessagesSquareIcon}
             label={senderLabel}
-            fitLabel={!senderTitle}
-            summary={foldSummary}
+            fitLabel={!senderTitle || (userMessage.peerName !== undefined && expanded)}
+            summary={userMessage.peerName !== undefined && expanded ? "" : foldSummary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}
             onOpenLabel={
