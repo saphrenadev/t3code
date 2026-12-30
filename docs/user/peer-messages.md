@@ -30,6 +30,8 @@ Ask your agent to list a peer's open threads, read a particular thread or send i
 
 ## End access or go back to stock
 
-Use `t3 peer revoke Morgan` or the ID from `t3 peer list`. If the other machine could not confirm, revoke access there too. Verify both lists.
+Use `t3 peer revoke Morgan` or the ID from `t3 peer list`. This ends sharing locally first, then tells the other server to forget the matching pairing. If it could not confirm, revoke access there too.
+
+A saved address shows where to contact the other server. It cannot confirm that your access still works. With a one-way link or an older server, a revoked address may stay listed until your next request. A confirmed refusal clears it. A connection error leaves it in place.
 
 Before switching a server to stock, back up its data and stop the service. Run `t3 peer quarantine --offline` with the fork on the same home. If this fails, stay on the fork. The command archives threads that still hold peer work until the fork returns. Starting stock directly skips that protection and can expose peer text to later turns with ordinary permissions.

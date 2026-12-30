@@ -32,6 +32,7 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -40,7 +41,7 @@ import { forkParked } from "../serverActivation.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { releaseQuarantine, taintedThreadIds } from "./peerQuarantine.ts";
 import { peerRefusal, type PeerAdmissionReads } from "./peerAdmission.ts";
-import { currentGrant, issueInvite, revokeInbound, unexpired } from "./peerGrants.ts";
+import { currentGrant, issueInvite, withdrawGrants, unexpired } from "./peerGrants.ts";
 import * as PeerMessageStore from "./PeerMessageStore.ts";
 import { isPeerTextTooLong, peerMessageText } from "./peerMessageText.ts";
 import { activeTaint, isHiddenFromPeers, withUnrecordedRuns } from "./peerTaint.ts";
@@ -98,6 +99,7 @@ export class PeerInbox extends Context.Service<
     readonly revoke: (
       peerId: PeerId,
       authenticated?: PeerMessageStore.PeerInboundGrant,
+      revokedGrantId?: string,
     ) => Effect.Effect<boolean, PeerInboxError>;
     readonly listThreads: (
       grant: PeerMessageStore.PeerInboundGrant,
@@ -154,6 +156,7 @@ const pageCursor = (thread: { readonly id: ThreadId; readonly updatedAt: DateTim
 
 const make = Effect.gen(function* () {
   const store = yield* PeerMessageStore.PeerMessageStore;
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -264,6 +267,7 @@ const make = Effect.gen(function* () {
     return {
       token,
       environmentId,
+      ...(paired.grantId === undefined ? {} : { grantId: paired.grantId }),
       ...(paired.expiresAt === undefined ? {} : { grantExpiresAt: paired.expiresAt }),
     };
   });
@@ -280,8 +284,19 @@ const make = Effect.gen(function* () {
     orInternal,
   );
 
-  const revoke: PeerInbox["Service"]["revoke"] = (peerId, authenticated) =>
-    revokeInbound(store, peerId, authenticated).pipe(orInternal);
+  const revoke: PeerInbox["Service"]["revoke"] = Effect.fn("PeerInbox.revoke")(function* (
+    peerId,
+    authenticated,
+    receipt,
+  ) {
+    const removed = yield* withdrawGrants(
+      store,
+      peerId,
+      authenticated === undefined ? { by: "owner" } : { by: "peer", authenticated, receipt },
+    );
+    if (removed.outbound) yield* secrets.remove(removed.outbound.secretName);
+    return removed.inbound !== undefined || removed.outbound !== undefined;
+  }, orInternal);
 
   const stillAdmitted = Effect.fnUntraced(function* (grant: PeerMessageStore.PeerInboundGrant) {
     const state = yield* store.get.pipe(orInternal);

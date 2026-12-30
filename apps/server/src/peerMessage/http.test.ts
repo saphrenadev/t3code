@@ -3,7 +3,11 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { PeerId, type PeerMessageSendRequest } from "@t3tools/contracts/peerMessage";
+import {
+  PEER_MESSAGE_THREADS_ROUTE,
+  PeerId,
+  type PeerMessageSendRequest,
+} from "@t3tools/contracts/peerMessage";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -84,6 +88,8 @@ const layerTheirInbox = Layer.succeed(PeerInbox.PeerInbox, {
 
 const layerTheirServer = Layer.mergeAll(
   PeerMessageHttp.layerPeerRoutes,
+  HttpRouter.add("GET", "/gateway", HttpServerResponse.text("Sign in", { status: 401 })),
+  HttpRouter.add("GET", "/unavailable", HttpServerResponse.text("Try again", { status: 503 })),
   HttpRouter.add(
     "GET",
     "/.well-known/t3/environment",
@@ -96,31 +102,39 @@ const layerTheirServer = Layer.mergeAll(
 );
 
 /** Our side reaches the test server at their https address. */
-const layerOurs = Layer.unwrap(
-  Effect.map(HttpClient.HttpClient, (server) =>
-    PeerMessageClient.layer.pipe(
-      Layer.provide(
-        Layer.succeed(
-          HttpClient.HttpClient,
-          HttpClient.mapRequest(server, (request) =>
-            HttpClientRequest.setUrl(request, request.url.replace(THEIRS, "")),
+const clientLayer = (listOverride?: string) =>
+  Layer.unwrap(
+    Effect.map(HttpClient.HttpClient, (server) =>
+      PeerMessageClient.layer.pipe(
+        Layer.provide(
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.mapRequest(server, (request) =>
+              HttpClientRequest.setUrl(
+                request,
+                request.url
+                  .replace(THEIRS, "")
+                  .replace(PEER_MESSAGE_THREADS_ROUTE, listOverride ?? PEER_MESSAGE_THREADS_ROUTE),
+              ),
+            ),
           ),
         ),
       ),
     ),
-  ),
-).pipe(
-  Layer.provideMerge(PeerMessageStore.layer),
-  Layer.provideMerge(ServerSecretStore.layer),
-  Layer.provide(
-    Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
-      getEnvironmentId: Effect.succeed(EnvironmentId.make("env-ours")),
-    }),
-  ),
-  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-http-" })),
-  Layer.provideMerge(layerTheirServer),
-  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
-);
+  ).pipe(
+    Layer.provideMerge(PeerMessageStore.layer),
+    Layer.provideMerge(ServerSecretStore.layer),
+    Layer.provide(
+      Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("env-ours")),
+      }),
+    ),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-http-" })),
+    Layer.provideMerge(layerTheirServer),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
+  );
+
+const layerOurs = clientLayer();
 
 const invite = {
   label: "Nathaniel",
@@ -163,6 +177,33 @@ describe("peer message routes", () => {
       assert.deepStrictEqual(yield* client.peers, []);
       assert.isTrue(Option.isNone(yield* secrets.get(secretName)));
     }).pipe(Effect.provide(layerOurs)),
+  );
+
+  it.effect("forgets a one-way grant after its issuer confirms it is gone", () =>
+    Effect.gen(function* () {
+      const client = yield* PeerMessageClient.PeerMessageClient;
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const { peerId, secretName } = yield* client.join(invite);
+      // This fixture's server no longer recognizes the original credential.
+      yield* secrets.set(secretName, new TextEncoder().encode("no-longer-issued"));
+      const error = yield* client.listThreads(peerId, {}).pipe(Effect.flip);
+      assert.include(error.message, "revoked");
+      assert.deepStrictEqual(yield* client.peers, []);
+      assert.isTrue(Option.isNone(yield* secrets.get(secretName)));
+    }).pipe(Effect.provide(layerOurs)),
+  );
+
+  it.effect.each(["/gateway", "/unavailable"])("keeps the pairing on %s", (route) =>
+    Effect.gen(function* () {
+      const client = yield* PeerMessageClient.PeerMessageClient;
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const grant = yield* client.join(invite);
+      const error = yield* client.listThreads(grant.peerId, {}).pipe(Effect.flip);
+      assert.include(error.message, route === "/gateway" ? "(401)" : "(503)");
+      assert.notInclude(error.message, "revoked");
+      assert.deepStrictEqual(yield* client.peers, [grant]);
+      assert.isTrue(Option.isSome(yield* secrets.get(grant.secretName)));
+    }).pipe(Effect.provide(clientLayer(route))),
   );
 
   it.effect("sends a code only over https, and only to the environment it is for", () =>

@@ -14,6 +14,8 @@ export const PEER_MESSAGE_PAIR_ROUTE = `${PEER_MESSAGE_ROUTE_PREFIX}v1/pair`;
 export const PEER_MESSAGE_THREADS_ROUTE = `${PEER_MESSAGE_ROUTE_PREFIX}v1/threads`;
 export const PEER_MESSAGE_THREAD_ROUTE = `${PEER_MESSAGE_THREADS_ROUTE}/:threadId`;
 export const PEER_MESSAGE_SEND_ROUTE = `${PEER_MESSAGE_ROUTE_PREFIX}v1/send`;
+/** Sent only when leaving. Identifies the reverse grant the other server can now forget. */
+export const PEER_MESSAGE_REVOKED_GRANT_HEADER = "x-t3-peer-revoked-grant";
 export const PEER_MESSAGE_LINK_ROUTE = `${PEER_MESSAGE_ROUTE_PREFIX}v1/link`;
 
 /** A reply to a reply is delivered; anything further is refused, so two agents cannot loop. */
@@ -63,6 +65,8 @@ export type PeerMessagePairRequest = typeof PeerMessagePairRequest.Type;
 
 export const PeerMessagePairResult = Schema.Struct({
   token: TrimmedNonEmptyString,
+  /** Public identifier of this grant, never accepted in place of the bearer token. */
+  grantId: Schema.optionalKey(PeerId),
   grantExpiresAt: Schema.optionalKey(Schema.DateTimeUtc),
   environmentId: EnvironmentId,
 });

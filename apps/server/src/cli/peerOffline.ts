@@ -8,7 +8,7 @@ import * as Layer from "effect/Layer";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { layerEventSink } from "../orchestration-v2/runtimeLayer.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import { issueInvite, listPeers, peerSummary, revokeInbound } from "../peerMessage/peerGrants.ts";
+import { issueInvite, listPeers, peerSummary } from "../peerMessage/peerGrants.ts";
 import * as PeerMessageClient from "../peerMessage/PeerMessageClient.ts";
 import * as PeerMessageStore from "../peerMessage/PeerMessageStore.ts";
 import { quarantineThreads, taintedThreadIds } from "../peerMessage/peerQuarantine.ts";
@@ -53,9 +53,8 @@ export const offlinePeers = Effect.gen(function* () {
     return listPeers(yield* store.get, yield* DateTime.now);
   });
   const revoke = Effect.fn("peer.offline.revoke")(function* (peerId: PeerId) {
-    const revoked = yield* revokeInbound(store, peerId);
     const { left, confirmed } = yield* client.leave(peerId);
-    return { revoked: revoked || left, unconfirmed: !confirmed };
+    return { revoked: left, unconfirmed: !confirmed };
   });
   return { invite, join, list, revoke };
 }).pipe(Effect.provide(PeerMessageClient.layer.pipe(Layer.provideMerge(PeerMessageStore.layer))));

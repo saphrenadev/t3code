@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { PeerId } from "@t3tools/contracts/peerMessage";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
+import { withdrawGrants } from "./peerGrants.ts";
 import * as PeerMessageStore from "./PeerMessageStore.ts";
 
 const layerConfig = () =>
@@ -45,6 +46,77 @@ it.layer(NodeServices.layer)("PeerMessageStore", (it) => {
       assert.equal(reopened.inbound.length, 20);
       assert.equal(reopened.revision, 20);
       assert.equal((yield* fs.stat(yield* statePath)).mode & 0o777, 0o600);
+    }).pipe(Effect.provide(layerConfig())),
+  );
+
+  it.effect("matches revocation to the exact grants, even after re-pairing", () =>
+    Effect.gen(function* () {
+      const store = yield* PeerMessageStore.make;
+      const inbound = grant("current");
+      const { peerId, environmentId, label, createdAt } = inbound;
+      const outbound: PeerMessageStore.PeerOutboundGrant = {
+        peerId,
+        environmentId,
+        label,
+        createdAt,
+        grantId: PeerId.make("local"),
+        issuedGrantId: PeerId.make("latest"),
+        secretName: "active",
+        url: "https://peer.example",
+      };
+      const pending = (kind: "message" | "continuation"): PeerMessageStore.QueuedPeerMessage => ({
+        kind,
+        owner: { peerId, label, hopCount: 0 },
+        receivedAt: createdAt,
+        commandId: CommandId.make(kind),
+        messageId: MessageId.make(kind),
+        threadId: ThreadId.make(kind),
+        text: "queued",
+      });
+      const seed = () =>
+        store.modify((state) => [
+          undefined,
+          {
+            ...state,
+            inbound: [inbound],
+            outbound: [outbound],
+            queue: [pending("message"), pending("continuation")],
+          },
+        ]);
+      yield* seed();
+      const previous = { ...inbound, tokenHash: "b".repeat(64) };
+      const unchanged = yield* store.get;
+      yield* withdrawGrants(store, peerId, {
+        by: "peer",
+        authenticated: previous,
+        receipt: "latest",
+      });
+      yield* withdrawGrants(store, peerId, { by: "refusal", secretName: "superseded" });
+      assert.deepEqual(yield* store.get, unchanged);
+      for (const receipt of [undefined, "superseded"]) {
+        yield* seed();
+        yield* withdrawGrants(store, peerId, { by: "peer", authenticated: inbound, receipt });
+        const state = yield* store.get;
+        assert.deepEqual(state.inbound, []);
+        assert.deepEqual(state.outbound, [outbound]);
+        assert.deepEqual(state.queue, [pending("continuation")]);
+      }
+      yield* seed();
+      yield* withdrawGrants(store, peerId, { by: "refusal", secretName: "active" });
+      const refused = yield* store.get;
+      assert.deepEqual(refused.inbound, [inbound]);
+      assert.deepEqual(refused.outbound, []);
+      assert.deepEqual(refused.queue, [pending("message")]);
+      yield* seed();
+      yield* withdrawGrants(store, peerId, {
+        by: "peer",
+        authenticated: inbound,
+        receipt: "latest",
+      });
+      const after = yield* (yield* PeerMessageStore.make).get;
+      assert.deepEqual(after.inbound, []);
+      assert.deepEqual(after.outbound, []);
+      assert.deepEqual(after.queue, []);
     }).pipe(Effect.provide(layerConfig())),
   );
 

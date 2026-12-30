@@ -53,6 +53,8 @@ export const PeerOutboundGrant = Schema.Struct({
   environmentId: EnvironmentId,
   url: TrimmedNonEmptyString,
   secretName: TrimmedNonEmptyString,
+  /** Issuer's receipt. Local work remains bound to our independently generated grantId. */
+  issuedGrantId: Schema.optionalKey(PeerId),
   createdAt: Schema.DateTimeUtc,
   grantId: Schema.optionalKey(PeerId),
   expiresAt: Schema.optionalKey(Schema.DateTimeUtc),
