@@ -62,6 +62,9 @@ import {
 } from "./Adapters/ClaudeAdapterSupport.ts";
 import { withTurnStartLeases, withTurnStartReservation } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as PeerMessageStore from "../peerMessage/PeerMessageStore.ts";
+import { guardPeerStart } from "../peerMessage/peerTurnStart.ts";
+import { withoutUnreadPeerMessages } from "../peerMessage/unreadPeerMessages.ts";
 import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
@@ -597,6 +600,7 @@ export const layer: Layer.Layer<
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const peerMessages = yield* PeerMessageStore.PeerMessageStore;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
@@ -2169,7 +2173,17 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const session = sessionResult.success;
+      const peerOwner = message.linkedSender?.peerOwner;
+      const session =
+        peerOwner === undefined
+          ? sessionResult.success
+          : guardPeerStart(sessionResult.success, {
+              run,
+              owner: peerOwner,
+              store: peerMessages,
+              isolation: resolvedRuntimePolicy.peerIsolation,
+              thread: (id) => projectionStore.getThreadRecords(id, ["contextTransfers"]),
+            });
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const canRewindNatively =
         session.providerSession.capabilities.checkpointing.providerCanRollbackConversation;
@@ -2960,7 +2974,7 @@ export const layer: Layer.Layer<
               : (yield* projectionStore.getProviderSwitchHistory(input.threadId, [
                   ...missedRunIds,
                 ])).flatMap((item) => ("skipped" in item ? [] : [item]));
-          const missedItems = missedHistory.filter(
+          const missedItems = withoutUnreadPeerMessages(missedHistory).filter(
             (item) => !isCovered(item) && ("unread" in item || historicalMessage(item) !== null),
           );
           // The resume fallback summary already covers every earlier run in order. A

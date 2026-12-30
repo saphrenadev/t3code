@@ -8,6 +8,8 @@ import { DeviceId } from "@t3tools/contracts/device";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PreviewTabId } from "@t3tools/contracts/preview";
 import type { PreviewAutomationRequest } from "@t3tools/contracts/previewAutomation";
+import { PeerId } from "@t3tools/contracts/peerMessage";
+import * as PeerMessageStore from "../peerMessage/PeerMessageStore.ts";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -2194,6 +2196,30 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       const proxyToken = yield* issueFor("proxyToken");
       const otherToken = yield* issueFor("otherToken");
       const captainToken = yield* issueFor("captainToken");
+      // Switch the same live caller from a normal session to one carrying another person's message.
+      const peer = { peerId: PeerId.make("other-environment"), label: "Henry" };
+      const now = DateTime.nowUnsafe();
+      const held = {
+        active: { ...peer, hopCount: 0, since: now },
+        itemIds: [],
+        releasedItemIds: [],
+        runIds: [],
+        peerRunIds: [],
+      };
+      let peerState: PeerMessageStore.PeerMessageState = {
+        version: 1,
+        revision: 0,
+        invites: [],
+        inbound: [],
+        outbound: [],
+        queue: [],
+        threads: {},
+        quarantined: [],
+      };
+      const store = {
+        ...(yield* PeerMessageStore.PeerMessageStore),
+        get: Effect.sync(() => peerState),
+      };
       const tool = (name: string, description: string) =>
         Tool.make(name, {
           description,
@@ -2226,6 +2252,9 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       });
       const OptionalToolkit = Toolkit.make(
         tool("delegate_task", "Delegates a task."),
+        tool("t3_peer_list", "Lists a peer's threads."),
+        tool("t3_peer_read", "Reads a peer's thread."),
+        tool("t3_peer_send", "Sends to a peer's thread."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
         oversizedTool,
@@ -2274,6 +2303,9 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
             OptionalToolkit,
             McpToolAccess.toLayer(OptionalToolkit, {
               delegate_task: reads,
+              t3_peer_list: reads,
+              t3_peer_read: reads,
+              t3_peer_send: reads,
               preview_open: reads,
               schedule_task: reads,
               oversized_budget_tool: reads,
@@ -2287,6 +2319,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       ).pipe(
         Layer.provide(layerDevice),
         Layer.provide(layerLiveThreadShell),
+        Layer.provide(Layer.succeed(PeerMessageStore.PeerMessageStore, store)),
         Layer.provide(makeLayerMcpSupport("t3-mcp-proxy-test-")),
         Layer.provide(Layer.succeedContext(registryContext)),
       );
@@ -2513,6 +2546,50 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "schedule_task",
         "small_budget_tool",
       ]);
+
+      peerState = {
+        ...peerState,
+        threads: {
+          [ThreadId.make("thread-proxyToken")]: held,
+          [ThreadId.make("thread-deferringToken")]: held,
+        },
+        outbound: [
+          {
+            ...peer,
+            environmentId: EnvironmentId.make("remote"),
+            url: "https://other.example",
+            secretName: "peer",
+            createdAt: now,
+          },
+        ],
+      };
+      const direct = ["t3_peer_list", "t3_peer_read", "t3_peer_send"];
+      expect(yield* deferring.listed).toEqual([...direct, "tool_search"]);
+      expect(yield* proxying.listed).toEqual([...direct, "tool_call", "tool_search"]);
+      for (const client of [deferring, proxying]) {
+        // A previous search on this session already loaded a browser tool.
+        expect(
+          (yield* client.call("tool_search", { query: "browser" })).result?.structuredContent,
+        ).toEqual({ tools: [] });
+        expect((yield* client.call("preview_open", {})).result?.structuredContent).toBeUndefined();
+        expect((yield* client.call("t3_peer_list", {})).result?.structuredContent).toEqual({
+          ok: true,
+        });
+      }
+      const visible = yield* proxying.call("tool_search", { query: "t3_peer" });
+      expect(visible.result?.structuredContent).toMatchObject({
+        tools: direct.map((name) => ({ name })),
+      });
+      const delegated = yield* proxying.call("tool_call", { name: "delegate_task" });
+      expect(delegated.error?.message).toContain("Tool unavailable");
+      expect(
+        (yield* proxying.call("tool_call", { name: "t3_peer_list" })).result?.structuredContent,
+      ).toEqual({ ok: true });
+      expect((yield* other.call("preview_open", {})).result?.structuredContent).toEqual({
+        ok: true,
+      });
+      peerState = { ...peerState, threads: {}, outbound: [] };
+      expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

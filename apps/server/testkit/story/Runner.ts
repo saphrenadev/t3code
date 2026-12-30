@@ -1,5 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import { CommandId, MessageId, ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2DomainEvent,
@@ -23,6 +29,9 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../../src/persistence/Sqlite.ts";
+import * as ServerEnvironment from "../../src/environment/ServerEnvironment.ts";
+import * as PeerInbox from "../../src/peerMessage/PeerInbox.ts";
+import * as PeerMessageStore from "../../src/peerMessage/PeerMessageStore.ts";
 import * as PreviewAgentActivity from "../../src/preview/PreviewAgentActivity.ts";
 import * as EffectWorker from "../../src/orchestration-v2/EffectWorker.ts";
 import * as CaptainReplyReactor from "../../src/orchestration-v2/CaptainReplyReactor.ts";
@@ -162,6 +171,33 @@ const run = Effect.fn("Story.run")(function* (
     ).pipe(Effect.orDie);
     yield* Context.get(reactor, CaptainReplyReactor.CaptainReplyReactor).start();
   }
+
+  const inbox = Context.get(
+    yield* Layer.build(
+      PeerInbox.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeedContext(runtime),
+            Layer.succeed(
+              ServerEnvironment.ServerEnvironment,
+              ServerEnvironment.ServerEnvironment.of({
+                getEnvironmentId: Effect.succeed(EnvironmentId.make("env-story")),
+                getDescriptor: Effect.succeed({
+                  environmentId: EnvironmentId.make("env-story"),
+                  label: "Story",
+                  platform: { os: "linux", arch: "x64" },
+                  serverVersion: "0.0.0-test",
+                  capabilities: { repositoryIdentity: true },
+                }),
+              }),
+            ),
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    ),
+    PeerInbox.PeerInbox,
+  );
 
   const recorded: Array<OrchestrationV2StoredEvent> = [];
   let recordedSignal = Deferred.makeUnsafe<void>();
@@ -450,6 +486,17 @@ const run = Effect.fn("Story.run")(function* (
           });
         }
         return;
+      }
+      case "Peer": {
+        yield* step
+          .use(inbox)
+          .pipe(
+            Effect.provideService(
+              PeerMessageStore.PeerMessageStore,
+              Context.get(runtime, PeerMessageStore.PeerMessageStore),
+            ),
+          );
+        return yield* settle;
       }
       case "ResumeQueuedRuns": {
         yield* orchestrator.resumeQueuedRuns.pipe(

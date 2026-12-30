@@ -101,7 +101,9 @@ const runIs =
     event.type === "run.updated" &&
     event.threadId === turn.threadId &&
     event.payload.id === turn.runId &&
-    event.payload.status === status;
+    // A peer's run that did not complete is stored as cancelled.
+    (event.payload.status === status ||
+      (status !== "completed" && event.payload.status === "cancelled"));
 
 const turnItemIs = (turn: StubTurn, id: TurnItemId) => (event: OrchestrationV2DomainEvent) =>
   event.type === "turn-item.updated" && event.threadId === turn.threadId && event.payload.id === id;

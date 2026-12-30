@@ -1,3 +1,4 @@
+import { PEER_MESSAGE_ROUTE_PREFIX } from "@t3tools/contracts/peerMessage";
 import * as NodeZlib from "node:zlib";
 
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
@@ -667,7 +668,13 @@ export const layerBrowserApiCors = Layer.unwrap(
         const withDevCors = devCors ? devCors(httpEffect) : undefined;
         return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
           const path = request.url.split("?", 1)[0];
-          if (path === MCP_HTTP_PATH || path?.startsWith(`${MCP_HTTP_PATH}/up/`)) return httpEffect;
+          if (
+            path === MCP_HTTP_PATH ||
+            path?.startsWith(`${MCP_HTTP_PATH}/up/`) ||
+            path?.startsWith(PEER_MESSAGE_ROUTE_PREFIX)
+          ) {
+            return httpEffect;
+          }
           if (!withDevCors) return withWildcardCors;
           if (request.headers.origin !== undefined) return withDevCors;
           if (request.method === "OPTIONS") {

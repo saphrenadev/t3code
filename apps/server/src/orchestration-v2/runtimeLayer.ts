@@ -52,6 +52,8 @@ import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryServic
 import * as ProviderSwitchService from "./ProviderSwitchService.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
+import * as PeerMessageStore from "../peerMessage/PeerMessageStore.ts";
+import { layerIsolatingPeers } from "../peerMessage/peerRuntimePolicy.ts";
 import { layerThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
@@ -85,7 +87,10 @@ const layerWorkspaceFoldersProvided = WorkspaceFolders.layer.pipe(
   Layer.provide(Layer.mergeAll(ProjectStore.layer, TaskFolderStore.layer, GitVcsDriver.layer)),
 );
 
-const layerRuntimePolicyProvided = RuntimePolicy.layerFromProjectStore.pipe(
+const layerRuntimePolicyProvided = layerIsolatingPeers.pipe(
+  Layer.provide(RuntimePolicy.layerFromProjectStore),
+  Layer.provide(PeerMessageStore.layer),
+  Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
   Layer.provide(layerWorkspaceFoldersProvided),
   Layer.provide(AgentSourceControlEnvironment.layer),
   Layer.provide(ProjectStore.layer),
@@ -109,7 +114,9 @@ const layerStores = Layer.mergeAll(
 
 // The server provides this same layer to thread subscriptions; memoized, they share one registry.
 export const layerEventSink = EventSink.layerFromStores.pipe(
-  Layer.provide(Layer.mergeAll(layerStores, ProjectionStore.layer, ThreadViewers.layer)),
+  Layer.provide(
+    Layer.mergeAll(layerStores, ProjectionStore.layer, ThreadViewers.layer, PeerMessageStore.layer),
+  ),
 );
 const layerProjectionMaintenanceProvided = ProjectionMaintenance.layer.pipe(
   Layer.provide(layerStores),
@@ -196,6 +203,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
       layerProviderSessionManagerProvided,
       layerProviderAuthServiceProvided,
       layerRunExecutionServiceProvided,
+      PeerMessageStore.layer,
       TurnItemPositionStore.layer,
     ),
   ),
@@ -246,6 +254,7 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
       layerCommandReceiptStoreProvided,
       layerContextHandoffServiceProvided,
       IdAllocator.layer,
+      PeerMessageStore.layer,
       ProjectStore.layer,
       TaskFolderStore.layer,
       layerProviderEventIngestorProvided,

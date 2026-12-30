@@ -1,11 +1,11 @@
 import {
+  EnvironmentId,
   type CommandId,
   type MessageId,
   type ProjectId,
   type RunId,
   type RunAttemptId,
   type ScheduledTaskId,
-  EnvironmentId,
   IsoDateTime,
   RuntimeRequestId,
   ThreadId,
@@ -164,6 +164,27 @@ const quote = (text: string) => JSON.stringify(clip(text, 28));
 /** Builders for server commands that fill ids and defaults from the story. */
 export const Thread = {
   ref: (id: string): ThreadId => ThreadId.make(id.startsWith("thread:") ? id : `thread:${id}`),
+
+  /** Asks to move the thread to a linked environment once its turn ends. */
+  move: (threadId: ThreadId): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: "thread.handoff.update (pending)",
+    threadId,
+    build: (ctx, tid) =>
+      Effect.succeed({
+        type: "thread.handoff.update",
+        commandId: ctx.nextCommandId("move"),
+        threadId: tid,
+        expected: null,
+        handoff: {
+          state: "pending",
+          handoffId: `handoff:${tid}`,
+          environmentId: EnvironmentId.make("env-elsewhere"),
+          label: "Elsewhere",
+          continuationPrompt: "Continue.",
+        },
+      }),
+  }),
 
   create: (
     threadId: ThreadId,

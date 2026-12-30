@@ -94,6 +94,7 @@ import {
 } from "../textGeneration/TextGenerationPresets.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { withoutUnreadPeerMessages } from "../peerMessage/unreadPeerMessages.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import type { ProviderChangeRequestActivity } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -1019,7 +1020,9 @@ export const make = Effect.gen(function* () {
       const { thread, runs, visibleItems, history, unreadItems } =
         yield* threads.getPullRequestThreadContext(threadId);
       const selected = selectHistory({
-        messages: history.flatMap((item) => historicalMessage(limitCommandOutput(item)) ?? []),
+        messages: withoutUnreadPeerMessages(history).flatMap(
+          (item) => historicalMessage(limitCommandOutput(item)) ?? [],
+        ),
         coverage: "Digest of the thread that made this change, oldest first.",
         omittedItems: unreadItems,
         budget: PR_THREAD_CONTEXT_BYTES,

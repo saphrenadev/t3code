@@ -502,6 +502,9 @@ const T3_MCP_TOOL_DEFINITIONS = {
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
   message_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
   user_status_update: tool(["Update", "Updating", "Updated", "its status"], "status-update"),
+  t3_peer_list: tool(["List", "Listing", "Listed", "other people's threads"], "thread-list"),
+  t3_peer_read: tool(["Read", "Reading", "Read", "another person's thread"], "thread-read"),
+  t3_peer_send: tool(["Message", "Messaging", "Messaged", "another person's agent"], "thread-send"),
   t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
   tool_search: tool(["Search", "Searching", "Searched", "T3 tools"], "tool-search"),
 } satisfies Record<string, T3McpToolDefinition>;

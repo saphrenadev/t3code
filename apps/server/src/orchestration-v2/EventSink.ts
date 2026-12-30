@@ -45,6 +45,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
+import * as PeerMessageStore from "../peerMessage/PeerMessageStore.ts";
+import {
+  guardPeerEvents,
+  isTaintedRun,
+  needsPeerGuard,
+  type PeerTaintReads,
+} from "../peerMessage/peerTaint.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
@@ -865,6 +872,47 @@ const layerBase: Layer.Layer<
       return rows.length > 0;
     });
 
+    const peerMessages = yield* PeerMessageStore.PeerMessageStore;
+    const peerTaintReads: PeerTaintReads<unknown, never> = {
+      thread: (threadId) => projectionStore.getThreadRecords(threadId, ["contextTransfers"]),
+      message: (threadId, messageId) =>
+        projectionStore
+          .getMessagesById(threadId, [messageId])
+          .pipe(Effect.map((messages) => messages.get(messageId))),
+      hasOtherWork: (threadId, runId) =>
+        sql`
+          SELECT 1 FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId} AND run_id != ${runId}
+            AND status IN ('preparing', 'starting', 'running', 'waiting')
+          UNION ALL
+          SELECT 1 FROM orchestration_v2_projection_provider_threads
+          WHERE thread_id = ${threadId}
+            AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+          UNION ALL
+          SELECT 1 FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${threadId} AND origin = 'provider_native'
+            AND status IN ('pending', 'running', 'waiting')
+          LIMIT 1
+        `.pipe(Effect.map((rows) => rows.length > 0)),
+    };
+
+    // Stock T3 runs a saved continuation after a crash, so none is saved for a tainted run.
+    const prepareEffects = Effect.fnUntraced(function* (
+      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>,
+    ) {
+      const continues = effects.some(({ request }) => request.type === "provider-runtime.continue");
+      const state = continues ? yield* peerMessages.get.pipe(Effect.option) : Option.none();
+      return yield* effectOutbox.prepareEnqueue(
+        Option.isNone(state)
+          ? effects
+          : effects.filter(
+              ({ request, threadId }) =>
+                request.type !== "provider-runtime.continue" ||
+                !isTaintedRun(state.value, { id: request.sourceRunId, threadId }),
+            ),
+      );
+    });
+
     const runOrdinalsIn = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
       new Map(
         events.flatMap((event) =>
@@ -874,13 +922,14 @@ const layerBase: Layer.Layer<
         ),
       );
 
-    const normalizeEvents = (
-      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    const normalizeEvents = Effect.fnUntraced(function* (
+      proposed: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
       keepStoredContextUsage = false,
-    ) => {
+    ) {
+      const events = yield* guardPeerEvents(peerMessages, proposed, peerTaintReads);
       const runOrdinals = runOrdinalsIn(events);
-      return Effect.forEach(
+      return yield* Effect.forEach(
         events,
         (input) =>
           Effect.gen(function* (): Effect.fn.Return<OrchestrationV2DomainEvent, unknown> {
@@ -898,7 +947,7 @@ const layerBase: Layer.Layer<
           }),
         { concurrency: 1 },
       );
-    };
+    });
 
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -945,7 +994,9 @@ const layerBase: Layer.Layer<
           (event) =>
             ProjectionStore.projectionReadsStoredRow(event) ||
             (!normalized && normalizationReadsStoredRow(event, input.keepStoredContextUsage)),
-        )
+        ) ||
+        // guardPeerEvents reads and records taint, so it needs the step-by-step write.
+        (yield* needsPeerGuard(peerMessages, events))
       ) {
         return undefined;
       }
@@ -987,7 +1038,7 @@ const layerBase: Layer.Layer<
       }
       const providerBatch = yield* ProjectionStore.ProviderBatchProjectionState;
       if (providerBatch === undefined) statements.push(yield* ProjectionStore.finishProgress(sql));
-      statements.push(...(yield* effectOutbox.prepareEnqueue(input.effects ?? [])));
+      statements.push(...(yield* prepareEffects(input.effects ?? [])));
       return {
         statements,
         stored: (results: ReadonlyArray<ReadonlyArray<unknown>>) => {
@@ -1287,7 +1338,7 @@ const layerBase: Layer.Layer<
           }
           const outcomes = yield* applyStoredEvents(
             committed,
-            yield* effectOutbox.prepareEnqueue(input.effects),
+            yield* prepareEffects(input.effects),
           );
           return { committed, outcomes };
         }).pipe(Effect.withTracerEnabled(false)),
@@ -1438,7 +1489,7 @@ const layerBase: Layer.Layer<
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
             });
-            const outboxWrites = yield* effectOutbox.prepareEnqueue(input.effects ?? []);
+            const outboxWrites = yield* prepareEffects(input.effects ?? []);
             const cancels = input.cancelUnsettledEffects !== undefined;
             const outcomes = yield* applyStoredEvents(storedEvents, cancels ? [] : outboxWrites);
             const cancelledEffectIds = yield* cancelUnsettledEffects(
@@ -1888,7 +1939,7 @@ const layerBase: Layer.Layer<
             error: null,
           };
           const trailingWrites = [
-            ...(yield* effectOutbox.prepareEnqueue(input.effects)),
+            ...(yield* prepareEffects(input.effects)),
             commandReceipts.prepareUpsert(receipt),
           ];
           const cancels = input.cancelUnsettledEffects !== undefined;

@@ -19,6 +19,7 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
+import { withoutUnreadPeerMessages } from "../peerMessage/unreadPeerMessages.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import type { OrchestratorV2Error } from "./Orchestrator.ts";
@@ -141,7 +142,7 @@ const make = Effect.gen(function* () {
         if (message.runId === null) return source.thread.historyOrigin === "v1_import";
         return (ordinals.get(message.runId) ?? Infinity) <= forkOrdinal;
       });
-      return { thread: source.thread, messages };
+      return { thread: source.thread, messages: withoutUnreadPeerMessages(messages) };
     },
   );
 
@@ -221,7 +222,7 @@ const make = Effect.gen(function* () {
         if (message !== undefined) referencedTitles = yield* referencedThreadTitles(message);
       } else {
         context = formatThreadTitleContext(
-          projection.messages.filter((message) => !message.streaming),
+          withoutUnreadPeerMessages(projection.messages.filter((message) => !message.streaming)),
         );
       }
       // A deleted source should not cost the fork its title.

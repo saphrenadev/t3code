@@ -302,6 +302,12 @@ import {
   normalizeMcpText,
   STREAMED_TOOL_JSON_SCAN_LIMIT,
 } from "@t3tools/provider-core/server/mcpToolPresentation";
+import {
+  ClaudePeerIsolationError,
+  decodeClaudeKeptLaunchSettings,
+  decodeClaudeKeptSettings,
+  isolateClaudeQueryOptions,
+} from "./claudePeerIsolation.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -4924,6 +4930,11 @@ function claudeRuntimeQueryPolicyKey(policy: ClaudeRuntimeQueryPolicy): string {
   });
 }
 
+/** The denied paths are left out: a file that comes and goes must not restart a process. */
+const claudePeerIsolationKey = (
+  isolation: ProviderAdapter.ProviderAdapterPeerIsolation | undefined,
+) => (isolation === undefined ? undefined : isolation.fullAccess ? "full-access" : "restricted");
+
 // Live-query reuse must include MCP pre-approvals, which can differ for the same policy key.
 export function claudeEffectiveQueryPolicyKey(
   queryPolicy: ClaudeRuntimeQueryPolicy,
@@ -4936,9 +4947,11 @@ export function claudeEffectiveQueryPolicyKey(
   },
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"],
+  peerIsolation?: ProviderAdapter.ProviderAdapterPeerIsolation,
 ): string {
   return JSON.stringify({
     workspace,
+    peerIsolation: claudePeerIsolationKey(peerIsolation),
     environment: mcpOverrides.environmentKey ?? "[]",
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
@@ -7658,6 +7671,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       toolSearchOverride: claudeToolSearchOverride(readEnv("ENABLE_TOOL_SEARCH")),
       allowMcpRetry: !envSources.some(hasMcpWait),
     };
+  });
+  /** The sign-in and the limits in the user's settings, which an isolated process does not load. */
+  const readKeptSettings = Effect.fn("ClaudeAdapter.readKeptSettings")(function* (
+    cwd: string | null,
+    launchArgSettings: ClaudeSdkSettings | undefined,
+  ) {
+    if (
+      yield* hasClaudeManagedMcpConfig().pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+      )
+    ) {
+      return yield* new ClaudePeerIsolationError({ reason: "managed-mcp" });
+    }
+    const { contents } = yield* readSettingsSnapshot(cwd, launchArgSettings);
+    return yield* Effect.all([
+      ...(launchArgSettings === undefined
+        ? []
+        : [decodeClaudeKeptLaunchSettings(launchArgSettings)]),
+      ...contents.map((raw) => decodeClaudeKeptSettings(raw)),
+    ]).pipe(
+      Effect.mapError((cause) => new ClaudePeerIsolationError({ reason: "settings", cause })),
+    );
   });
   // Claude writes a task's output under one root only, so these need no precedence. It ignores
   // project and local settings for its temp folder.
@@ -17681,7 +17716,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             live !== null &&
             live.nativeThreadId === nativeThreadId &&
             !hasClaudeQueryEnded(live) &&
-            isClaudeProviderContinuationTurn(turnInput)
+            isClaudeProviderContinuationTurn(turnInput) &&
+            claudePeerIsolationKey(live.runtimePolicy.peerIsolation) ===
+              claudePeerIsolationKey(turnInput.runtimePolicy.peerIsolation)
           ) {
             const continuationSelection = compileClaudeModelSelection(
               turnInput.modelSelection,
@@ -17702,6 +17739,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           let mcpSession = yield* mcpSessions.read(turnInput.threadId);
           if (mcpSession?.refreshGatewayTools) {
             mcpSession = yield* mcpSession.refreshGatewayTools(turnInput.appThread);
+          }
+          const { peerIsolation } = turnInput.runtimePolicy;
+          if (peerIsolation !== undefined) {
+            mcpSession = McpProviderSession.withPeerIsolation(mcpSession);
           }
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while T3 work that will wake this thread is still running.
@@ -17761,16 +17802,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             queryPolicy,
             { ...mcpOverrides, environmentKey },
             turnInput.runtimePolicy.workspace,
+            peerIsolation,
           );
           const t3McpServer = mcpOverrides.mcpServers?.[CLAUDE_T3_MCP_SERVER];
-          const backgroundWorkPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, {
-            ...(mcpOverrides.allowedTools && { allowedTools: mcpOverrides.allowedTools }),
-            // The process needs T3's current credential; the user's servers and skills can wait.
-            ...(t3McpServer && { mcpServers: { [CLAUDE_T3_MCP_SERVER]: t3McpServer } }),
-            environmentKey: ProviderAdapter.runtimePolicyEnvironmentAccountKey(
-              turnInput.runtimePolicy,
-            ),
-          });
+          const backgroundWorkPolicyKey = claudeEffectiveQueryPolicyKey(
+            queryPolicy,
+            {
+              ...(mcpOverrides.allowedTools && { allowedTools: mcpOverrides.allowedTools }),
+              // The process needs T3's current credential; the user's servers and skills can wait.
+              ...(t3McpServer && { mcpServers: { [CLAUDE_T3_MCP_SERVER]: t3McpServer } }),
+              environmentKey: ProviderAdapter.runtimePolicyEnvironmentAccountKey(
+                turnInput.runtimePolicy,
+              ),
+            },
+            undefined,
+            peerIsolation,
+          );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
           // A resumed session restores recurring crons, which can last weeks, except on older
@@ -17803,6 +17850,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 environmentKey: ProviderAdapter.runtimePolicyEnvironmentKey(live.runtimePolicy),
               },
               live.runtimePolicy.workspace,
+              peerIsolation,
             ) === openedQueryPolicyKey;
           const holdsBackgroundWork = Effect.fnUntraced(function* (live: ClaudeLiveQueryContext) {
             return (
@@ -18017,6 +18065,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               { concurrency: "unbounded" },
             );
           const { toolSearchOverride, allowMcpRetry } = startupEnvSettings;
+          const keptSettings =
+            peerIsolation === undefined
+              ? []
+              : yield* readKeptSettings(turnInput.runtimePolicy.cwd, launchArgSettings);
           const closingExisting =
             existing !== null && (yield* Ref.get(queryContext)) === existing ? existing : null;
           const closedExistingNativeThreadId =
@@ -18066,13 +18118,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const shouldResume =
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
           const sdkSettings = withThreadSkillSettings(
-            launchArgSettings === undefined
+            launchArgSettings === undefined || peerIsolation !== undefined
               ? undefined
               : claudeSdkLaunchArgSettings(launchArgSettings),
             mcpOverrides.sdkSettings,
           );
           const captain = McpProviderSession.isCaptainSession(mcpSession);
-          const queryOptions = makeClaudeQueryOptions({
+          const requestedOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
@@ -18134,6 +18186,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
             claudeInChrome,
           });
+          const queryOptions =
+            peerIsolation === undefined
+              ? requestedOptions
+              : isolateClaudeQueryOptions(requestedOptions, {
+                  isolation: peerIsolation,
+                  permissionMode: queryPolicy.permissionMode,
+                  folders: [
+                    ...(turnInput.runtimePolicy.cwd === null ? [] : [turnInput.runtimePolicy.cwd]),
+                    ...(turnInput.runtimePolicy.workspace?.extraRoots ?? []),
+                  ],
+                  kept: keptSettings,
+                });
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({
               environment: adapterOptions.environment,

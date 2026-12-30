@@ -26,6 +26,8 @@ import * as ServerConfig from "../src/config.ts";
 import * as McpSessionRegistryTestkit from "../src/mcp/McpSessionRegistry.testkit.ts";
 import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
 import * as ManagedPolicy from "../src/policy/ManagedPolicy.ts";
+import * as PeerMessageStore from "../src/peerMessage/PeerMessageStore.ts";
+import { layerIsolatingPeers } from "../src/peerMessage/peerRuntimePolicy.ts";
 import * as PreviewAgentActivity from "../src/preview/PreviewAgentActivity.ts";
 import * as ProjectSetupScriptRunner from "../src/project/ProjectSetupScriptRunner.ts";
 import * as WorktreeSetupTracker from "../src/project/WorktreeSetupTracker.ts";
@@ -348,12 +350,16 @@ export function layerWithRegistry<Error>(
   ).pipe(Layer.provide(McpProviderSessions.layer));
   const layerContinuationRequests =
     options.continuationRequests ?? ProviderContinuationRequests.layer;
+  const layerRegistry = registryLayer.pipe(
+    Layer.provide(Layer.merge(layerContinuationRequests, layerMcpProviderSessions)),
+  );
   const layerLeaves = Layer.mergeAll(
-    registryLayer.pipe(
-      Layer.provide(Layer.merge(layerContinuationRequests, layerMcpProviderSessions)),
-    ),
+    layerRegistry,
     layerContinuationRequests,
-    RuntimePolicy.layerEnforcingCeiling.pipe(
+    layerIsolatingPeers.pipe(
+      Layer.provide(RuntimePolicy.layerEnforcingCeiling),
+      Layer.provide(layerRegistry),
+      Layer.provide(PeerMessageStore.layer),
       Layer.provide(
         scenario.runtimePolicyOverride === undefined
           ? layerScenarioWorkspacePolicy
@@ -410,6 +416,7 @@ export function layerWithRegistry<Error>(
   const layerReplayRuntime = Layer.mergeAll(
     RuntimeLayer.layerCore,
     RuntimeLayer.layerEventSink,
+    PeerMessageStore.layer,
     EffectOutbox.layer,
     // The same memoized instances the orchestrator and run execution service use.
     PreviewAgentActivity.layer,
