@@ -486,6 +486,9 @@ const T3_MCP_TOOL_DEFINITIONS = {
   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
+  t3_peer_list: tool(["List", "Listing", "Listed", "other people's threads"], "thread-list"),
+  t3_peer_read: tool(["Read", "Reading", "Read", "another person's thread"], "thread-read"),
+  t3_peer_send: tool(["Message", "Messaging", "Messaged", "another person's agent"], "thread-send"),
   t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
   tool_search: tool(["Search", "Searching", "Searched", "T3 tools"], "tool-search"),
 } satisfies Record<string, T3McpToolDefinition>;

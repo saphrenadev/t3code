@@ -41,6 +41,8 @@ function isThreadMessage(message: PromptMessage, opensThread: boolean) {
     // t3_thread_read returns the stored text without attached composer records.
     !message.context?.records.length &&
     message.createdBy === "agent" &&
+    // Another person's message is not in a thread that this one's agent may read.
+    message.linkedSender?.peerOwner === undefined &&
     (message.senderThreadId !== undefined || message.linkedSender !== undefined) &&
     withMessageSenderNote(message, message.text) !== message.text
   );

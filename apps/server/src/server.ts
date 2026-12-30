@@ -229,6 +229,10 @@ import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
 import * as CloudHttp from "./cloud/http.ts";
 import * as GuestHttp from "./guest/http.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
+import * as PeerInbox from "./peerMessage/PeerInbox.ts";
+import * as PeerMessageClient from "./peerMessage/PeerMessageClient.ts";
+import * as PeerMessageHttp from "./peerMessage/http.ts";
+import * as PeerMessageStore from "./peerMessage/PeerMessageStore.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as HostEnrollment from "./cloud/HostEnrollment.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
@@ -1055,6 +1059,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(PullRequestHttp.layer),
       Layer.provide(PreviewHttp.layer.pipe(Layer.provide(ThreadBrowser.layer))),
       Layer.provide(ProjectHttp.layer),
+      Layer.provide(PeerMessageHttp.layerAdmin),
       Layer.provide(speechHttpApiLayer),
       Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
       Layer.provide(WebhookRoute.layer.pipe(Layer.provide(RelayDeliveryProof.layer))),
@@ -1067,6 +1072,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,
     LinkThreadHttp.layer,
+    PeerMessageHttp.layerPeerRoutes,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
@@ -1096,6 +1102,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
+  Layer.effectDiscard(PeerInbox.PeerInbox.pipe(Effect.flatMap((inbox) => inbox.start))),
   // Runs moves that waited for a turn to end, and settles any a restart cut short.
   Layer.effectDiscard(
     ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_())),
@@ -1113,6 +1120,17 @@ const layerMakeRoutes = Layer.mergeAll(
       RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
       LaunchNotices.layer,
     ),
+  ),
+  // Other people's agents: their messages to threads here, and ours to theirs.
+  Layer.provide(
+    Layer.merge(
+      PeerInbox.layer.pipe(
+        Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+      ),
+      PeerMessageClient.layer.pipe(
+        Layer.provide(Layer.merge(ServerSecretStore.layer, ServerEnvironment.layerIdentity)),
+      ),
+    ).pipe(Layer.provideMerge(PeerMessageStore.layer)),
   ),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.
   Layer.provide(PeerLinkRequests.layer),

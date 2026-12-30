@@ -1275,6 +1275,41 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("replaces the Claude process when a thread starts or stops holding a peer's text", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness({
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, launchArgs: "--chrome --add-dir /shared" },
+      });
+      const isolated = {
+        runtimeMode: "approval-required",
+        peerIsolation: { deniedPaths: ["/home/me/.codex"], fullAccess: false },
+      } as const;
+      for (const [text, runtimePolicy] of [
+        ["mine", {}],
+        ["theirs", isolated],
+        ["theirs again", isolated],
+        ["mine again", {}],
+      ] as const) {
+        yield* h.startTurn(text, { runtimePolicy });
+        yield* h.finishTurn();
+      }
+      const opened = h.claude.openedInputs().map(({ options }) => options);
+      assert.deepEqual(
+        opened.map(({ settingSources, permissionMode }) => [settingSources, permissionMode]),
+        [
+          [undefined, "bypassPermissions"],
+          [[], "default"],
+          [undefined, "bypassPermissions"],
+        ],
+      );
+      const [mine, theirs] = opened;
+      assert.include(mine?.additionalDirectories ?? [], "/shared");
+      assert.notInclude(theirs?.additionalDirectories ?? [], "/shared");
+      assert.notInclude(theirs?.additionalDirectories ?? [], h.attachmentsDir);
+      assert.notProperty(theirs?.extraArgs, "chrome");
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect(
     "opens each turn's Claude process inside the installation gate and emits startup phases",
     () =>

@@ -13,6 +13,7 @@ import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/
 import type {
   ProviderApprovalDecision,
   ProviderUserInputAnswers,
+  RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -51,6 +52,9 @@ export interface StartTurnCallView extends CallViewBase {
   readonly attachments: ReadonlyArray<string>;
   readonly model: string;
   readonly cwd: string | null;
+  readonly runtimeMode: RuntimeMode;
+  /** The turn holds another person's text, so the adapter must cut it off. */
+  readonly isolated: boolean;
   readonly providerThreadId: ProviderThreadId;
   readonly pendingBackgroundTaskIds: ReadonlyArray<string>;
   readonly raw: ProviderAdapter.ProviderAdapterTurnInput;

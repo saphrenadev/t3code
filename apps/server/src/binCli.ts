@@ -26,6 +26,7 @@ import type { environmentCommand } from "./cli/environment.ts";
 import type { feedbackCommand } from "./cli/feedback.ts";
 import type { installCommand } from "./cli/install.ts";
 import type { pairCommand } from "./cli/pair.ts";
+import type { peerCommand } from "./cli/peer.ts";
 import type { policyCommand } from "./cli/policy.ts";
 import type { projectCommand } from "./cli/project.ts";
 import type { serveCommand, startCommand } from "./cli/serverCommand.ts";
@@ -149,6 +150,7 @@ type LoadedCliSubcommand =
   | typeof themeCommand
   | typeof traceCommand
   | typeof doctorCommand
+  | typeof peerCommand
   | typeof policyCommand
   | typeof triageCommand
   | typeof connectCommand
@@ -219,6 +221,11 @@ function makeSubcommandEntries(
       name: "mcp",
       description: "Connect outside agents to this environment over MCP.",
       load: () => import("./cli/connect.ts").then((m) => m.mcpCommand),
+    },
+    {
+      name: "peer",
+      description: "Share unsettled threads with other people's agents.",
+      load: () => import("./cli/peer.ts").then((m) => m.peerCommand),
     },
     {
       name: "browser",

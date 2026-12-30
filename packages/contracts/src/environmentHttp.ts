@@ -102,6 +102,15 @@ import {
   EnvironmentSpeechTranscriptionResult,
 } from "./speech.ts";
 import { PeerLinkClientPairingCredential, PeerLinkClientPairingRequest } from "./peerLink.ts";
+import {
+  PeerInviteInput,
+  PeerInviteResult,
+  PeerJoinInput,
+  PeerList,
+  PeerRevokeInput,
+  PeerRevokeResult,
+  PeerSummary,
+} from "./peerMessage.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
   OrchestrationV2ShellHttpSnapshot,
@@ -151,6 +160,7 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "speech_busy",
   "speech_model_unmatched",
   "session_key_required",
+  "peer_refused",
 ]);
 export type EnvironmentRequestInvalidReason = typeof EnvironmentRequestInvalidReason.Type;
 
@@ -857,6 +867,46 @@ class EnvironmentPreviewHttpApi extends HttpApiGroup.make("preview").add(
   }).middleware(EnvironmentAuthenticatedAuth),
 ) {}
 
+const EnvironmentPeerMessagesErrors = [
+  EnvironmentRequestInvalidError,
+  EnvironmentScopeRequiredError,
+  EnvironmentInternalError,
+];
+
+/** `t3 peer`: who else's agents may message threads here, and whose threads agents here may. */
+class EnvironmentPeerMessagesHttpApi extends HttpApiGroup.make("peerMessages")
+  .add(
+    HttpApiEndpoint.post("invite", "/api/peers/invite", {
+      headers: OptionalBearerHeaders,
+      payload: PeerInviteInput,
+      success: PeerInviteResult,
+      error: EnvironmentPeerMessagesErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("join", "/api/peers/join", {
+      headers: OptionalBearerHeaders,
+      payload: PeerJoinInput,
+      success: PeerSummary,
+      error: EnvironmentPeerMessagesErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("list", "/api/peers", {
+      headers: OptionalBearerHeaders,
+      success: PeerList,
+      error: EnvironmentPeerMessagesErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("revoke", "/api/peers/revoke", {
+      headers: OptionalBearerHeaders,
+      payload: PeerRevokeInput,
+      success: PeerRevokeResult,
+      error: EnvironmentPeerMessagesErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
 export class EnvironmentVoiceBodyLimit extends HttpApiMiddleware.Service<EnvironmentVoiceBodyLimit>()(
   "EnvironmentVoiceBodyLimit",
   { error: EnvironmentRequestInvalidError },
@@ -1220,6 +1270,7 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentOrchestrationHttpApi)
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentPreviewHttpApi)
+  .add(EnvironmentPeerMessagesHttpApi)
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentVoiceHttpApi)
   .add(EnvironmentConnectHttpApi)

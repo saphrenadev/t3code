@@ -21,6 +21,7 @@ import {
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { PeerId } from "@t3tools/contracts/peerMessage";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
@@ -45,6 +46,7 @@ import * as AssetSigner from "../../assets/AssetSigner.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as PeerMessageStore from "../../peerMessage/PeerMessageStore.ts";
 import * as ServerHttp from "../../http.ts";
 import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
@@ -259,6 +261,11 @@ const serveBox = (
     const core = yield* Layer.mergeAll(
       ThreadImportService.layer.pipe(
         Layer.provideMerge(layerOrchestration("box", boxRepo, captured)),
+        Layer.provide(
+          PeerMessageStore.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(process.cwd(), stateDir)),
+          ),
+        ),
       ),
       VcsProcess.layer,
     ).pipe(
@@ -890,6 +897,83 @@ it.live("a move to an older machine leaves the context behind, not the messages"
       expect(firstTurn?.text).toContain("T3 Code on this machine is older");
     }),
   ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live(
+  "moves an answered peer prompt with its name, leaving undelivered prompts and reply addresses behind",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const { root, laptopRepo, boxRepo } = yield* makeRepos;
+        const boxTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const laptopTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const b = yield* serveBox(boxRepo, path.join(root, "box-state"), boxTurns);
+        const a = yield* makeLaptop(laptopRepo, laptopTurns);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedThread(a, laptopRepo);
+        const original = yield* a.orchestrator.getThreadProjection(threadId);
+        const asked = original.turnItems.find((item) => item.type === "user_message")!;
+        expect(asked.runId).not.toBeNull();
+        const lastOrdinal = Math.max(...original.turnItems.map((item) => item.ordinal));
+        const now = yield* DateTime.now;
+        const linkedSender = {
+          environmentId: EnvironmentId.make("peer-owner:n"),
+          threadId: ThreadId.make("peer-message:n:private-reply-target"),
+          title: "Nathaniel's agent",
+          peerOwner: {
+            label: "Nathaniel",
+            peerId: PeerId.make("n"),
+            hopCount: 0,
+            grantId: PeerId.make("private-generation"),
+            replyThreadId: ThreadId.make("private-reply-target"),
+          },
+        };
+        yield* a.sink.write({
+          events: ["ANSWERED_QUESTION", "DROPPED_QUESTION"].map((name, index) => ({
+            type: "turn-item.updated" as const,
+            id: EventId.make(`event:peer-prompt:${index}`),
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...asked,
+              id: TurnItemId.make(`turn-item:peer-prompt:${index}`),
+              messageId: MessageId.make(`message:peer-prompt:${index}`),
+              ordinal: lastOrdinal + index + 1,
+              runId: index === 0 ? asked.runId : null,
+              text: `[From Nathaniel]\n\n${name}`,
+              createdBy: "agent" as const,
+              creationSource: "web" as const,
+              linkedSender,
+            },
+          })),
+        });
+        const moved = yield* a.handoff.start({ threadId, environmentId: box.environmentId });
+        if (moved.state !== "departed") return yield* Effect.die("the thread did not move");
+        yield* idle(b.orchestrator, moved.threadId);
+        const after = yield* b.orchestrator.getThreadProjection(moved.threadId);
+        const peer = after.turnItems.find(
+          (row) => row.type === "user_message" && row.text.includes("ANSWERED_QUESTION"),
+        );
+        expect(peer).toMatchObject({
+          type: "user_message",
+          createdBy: "agent",
+          runId: null,
+          linkedSender: {
+            title: "Nathaniel's agent",
+            peerOwner: { label: "Nathaniel", answeredBeforeMove: true },
+          },
+        });
+        const timeline = JSON.stringify(after.turnItems);
+        expect(timeline).not.toContain("DROPPED_QUESTION");
+        expect(timeline).not.toContain("private-reply-target");
+        expect(timeline).not.toContain("private-generation");
+        const [firstTurn] = yield* Ref.get(boxTurns);
+        expect(firstTurn?.text).toContain("Nathaniel's agent sent this message");
+        expect(firstTurn?.text).not.toContain("DROPPED_QUESTION");
+        expect(firstTurn?.text).not.toContain("t3_peer_send");
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
 );
 
 it.live("a thread moves with the conversation it shows, across forks and rewinds", () =>

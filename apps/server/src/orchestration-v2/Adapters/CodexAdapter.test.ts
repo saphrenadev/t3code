@@ -57,6 +57,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { CODEX_DIRECT_ONLY_T3_TOOLS } from "@t3tools/provider-core/server/mcpSession";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -2112,7 +2113,7 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         url: "http://127.0.0.1:43123/mcp",
         tool_timeout_sec: 3_900,
         http_headers: { Authorization: "Bearer secret-codex-token" },
-        disabled_tools: ["t3_thread_wait", "delegate_task"],
+        disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
       });
       assert.deepEqual(config["mcp_servers.t3-code-direct"], {
         url: "http://127.0.0.1:43123/mcp",
@@ -2121,7 +2122,7 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
           Authorization: "Bearer secret-codex-token",
           "t3-direct-tools": "1",
         },
-        enabled_tools: ["t3_thread_wait", "delegate_task"],
+        enabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
         omit_tools_from: ["code_mode", "deferred"],
       });
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
@@ -2235,6 +2236,108 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
           "http://127.0.0.1:43123/mcp/up/~sender",
         );
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "loads a thread again, with the user's config left out, while it holds a peer's text",
+    () =>
+      Effect.gen(function* () {
+        const { thread, controller } = yield* openCodexHarness({
+          scenario: "peer-isolation",
+          client: {
+            onRequest: (method, params, ctrl, fallback) => {
+              if (method === "config/read") {
+                return Effect.succeed({
+                  config: { mcp_servers: { linear: { url: "https://linear" } } },
+                  origins: {},
+                });
+              }
+              if (method === "thread/unsubscribe") {
+                const { threadId } = params as { readonly threadId: string };
+                return ctrl
+                  .schedule(ctrl.emitNotification("thread/closed", { threadId }))
+                  .pipe(Effect.as({ status: "unsubscribed" }));
+              }
+              if (method !== "thread/resume") return fallback();
+              const { config } = params as { readonly config: Record<string, unknown> };
+              const id = config.default_permissions;
+              return fallback().pipe(
+                Effect.map((response) =>
+                  Object.assign({}, response, {
+                    activePermissionProfile: id === undefined ? null : { id },
+                  }),
+                ),
+              );
+            },
+          },
+        });
+        const isolated = {
+          runtimeMode: "approval-required",
+          peerIsolation: { deniedPaths: ["/home/me/.claude"], fullAccess: false },
+        } as const;
+        yield* thread.turn("mine");
+        yield* thread.turn("theirs", { runtimePolicy: isolated });
+        yield* thread.turn("theirs again", { runtimePolicy: isolated });
+        yield* thread.turn("mine again");
+
+        const sent = controller
+          .requests()
+          .filter(({ method }) =>
+            ["thread/resume", "thread/unsubscribe", "turn/start"].includes(method),
+          );
+        assert.deepEqual(
+          sent.map(({ method }) => method),
+          [
+            "turn/start",
+            "thread/unsubscribe",
+            "thread/resume",
+            "turn/start",
+            "turn/start",
+            "thread/unsubscribe",
+            "thread/resume",
+            "turn/start",
+          ],
+        );
+        const [first, , load, theirs, , , restored] = sent.map(
+          ({ params }) => params as Record<string, unknown>,
+        );
+        const config = load?.config as Record<string, unknown>;
+        assert.equal(config.default_permissions, "t3-peer");
+        assert.equal(config["mcp_servers.linear.enabled"], false);
+        assert.equal(load?.approvalPolicy, "untrusted");
+        // Codex takes a sandbox or a profile, and drops the profile when it gets both.
+        assert.notProperty(load, "sandbox");
+        assert.notProperty(theirs, "sandboxPolicy");
+        assert.equal(theirs?.approvalPolicy, "untrusted");
+        assert.property(first, "sandboxPolicy");
+        assert.notProperty(restored?.config, "default_permissions");
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("does not start a peer's turn on a Codex that ignores the profile", () =>
+    Effect.gen(function* () {
+      const { thread, controller } = yield* openCodexHarness({
+        scenario: "peer-isolation-ignored",
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "config/read"
+              ? Effect.succeed({ config: { mcp_servers: {} }, origins: {} })
+              : method === "thread/unsubscribe"
+                ? Effect.succeed({ status: "notLoaded" })
+                : fallback(),
+        },
+      });
+      const error = yield* thread
+        .turn("theirs", {
+          runtimePolicy: {
+            runtimeMode: "approval-required",
+            peerIsolation: { deniedPaths: [], fullAccess: false },
+          },
+        })
+        .pipe(Effect.flip);
+      assert.include(String(error.cause), "did not apply the limits");
+      assert.isUndefined(controller.requests().find(({ method }) => method === "turn/start"));
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("asks Codex to refresh MCP tools when a server says its list changed", () =>

@@ -21,6 +21,11 @@ import * as Schema from "effect/Schema";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
+import {
+  isAgentWork,
+  isUnreadPeerMessage,
+  withoutUnreadPeerMessages,
+} from "../peerMessage/unreadPeerMessages.ts";
 
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
@@ -201,12 +206,14 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
     );
     return {
       // Tool rows are hidden only with their run, and no run here is rolled back.
-      items: items.filter((item) =>
-        "unread" in item
-          ? item.runId === null
-            ? boundary === 0
-            : !clearedRunIds.has(item.runId)
-          : visible.has(item),
+      items: withoutUnreadPeerMessages(
+        items.filter((item) =>
+          "unread" in item
+            ? item.runId === null
+              ? boundary === 0
+              : !clearedRunIds.has(item.runId)
+            : visible.has(item),
+        ),
       ),
       cleared: boundary > 0,
     };
@@ -330,6 +337,7 @@ export const readSideChatDigest = Effect.fn("orchestrationV2.contextHandoff.read
   ) {
     const lines: Array<SideChatDigestLine> = [];
     let size = 0;
+    const answered = new Set<RunId | null>();
     let before: Pick<OrchestrationV2TurnItem, "ordinal" | "id"> | undefined;
     while (true) {
       const page = yield* projectionStore.getTurnItemTail(source.thread.id, {
@@ -339,6 +347,9 @@ export const readSideChatDigest = Effect.fn("orchestrationV2.contextHandoff.read
         before,
       });
       for (const item of visibleConversationItems(source, page)) {
+        // Newest first, so an answer is read before the message it answers.
+        if (isAgentWork(item)) answered.add(item.runId);
+        if (isUnreadPeerMessage(item, answered)) continue;
         const line = summarizeDeltaItem(item);
         if (line === null) continue;
         // A truncated line is a V8 slice that keeps the item's whole text alive. The copy lets the
@@ -711,6 +722,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
                 }),
             ),
           );
+        const deltaItems = withoutUnreadPeerMessages(input.deltaItems);
         const coverage = handoffCoverage({
           threadId: input.sourceThreadId,
           coveredRunOrdinals: input.coveredRunOrdinals,
@@ -718,7 +730,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         });
         const commented = new Map<string, OrchestrationV2TurnItem>();
         const selected = selectHistory({
-          messages: input.deltaItems.flatMap((item) => {
+          messages: deltaItems.flatMap((item) => {
             const message = historicalMessage(
               limitCommandOutput(withContextSources(item, attachmentsDir)),
             );
@@ -742,7 +754,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           strategy: "fork_delta_summary",
           status: "ready",
           summaryMessageId: null,
-          summaryText: makeForkDeltaSummary(input),
+          summaryText: makeForkDeltaSummary({ ...input, deltaItems }),
           history: {
             messages: selected.messages,
             coverage,
@@ -802,7 +814,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       const coverage = handoffCoverage(input);
       const commented = new Map<string, OrchestrationV2TurnItem>();
       const selected = selectHistory({
-        messages: input.items.flatMap((item) => {
+        messages: withoutUnreadPeerMessages(input.items).flatMap((item) => {
           if ("skipped" in item || "unread" in item) return [];
           const message = historicalMessage(
             limitCommandOutput(withContextSources(item, attachmentsDir)),

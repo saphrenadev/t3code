@@ -41,6 +41,7 @@ const promptPartText = (
 };
 
 const canJoinPrompt = (message: OrchestrationV2ConversationMessage) =>
+  message.linkedSender?.peerOwner === undefined &&
   message.delegatedCompletion === undefined &&
   message.notification === undefined &&
   !isSlashCommand(message) &&

@@ -5,16 +5,18 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as Duration from "effect/Duration";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
 import type * as Orchestrator from "../../src/orchestration-v2/Orchestrator.ts";
+import type * as PeerInbox from "../../src/peerMessage/PeerInbox.ts";
 import type { CallMatcher, CallOutcome, Calls } from "./Calls.ts";
 import { summarize } from "./Match.ts";
 import { type ProviderEventBuilder, ProviderEvents } from "./ProviderEvents.ts";
-import type { StepFailed } from "./Report.ts";
+import { StepFailed } from "./Report.ts";
 import {
   type CallReply,
   type CallView,
@@ -69,6 +71,11 @@ export type Step =
       readonly _tag: "BrowserFocus";
       readonly threadId: ThreadId;
       readonly expected: boolean;
+    }
+  | {
+      readonly _tag: "Peer";
+      readonly summary: string;
+      readonly use: (inbox: PeerInbox.PeerInbox["Service"]) => Effect.Effect<void, StepFailed>;
     }
   | { readonly _tag: "ResumeQueuedRuns" }
   | { readonly _tag: "FailWrites"; readonly failing: boolean | "refused" }
@@ -173,6 +180,22 @@ export const browserFocus = (threadId: ThreadId, expected: boolean): Step => ({
   expected,
 });
 
+/** Acts as another person's agent, then runs whatever it started. */
+export const peer = <E>(
+  summary: string,
+  use: (inbox: PeerInbox.PeerInbox["Service"]) => Effect.Effect<void, E>,
+): Step => ({
+  _tag: "Peer",
+  summary,
+  use: (inbox) =>
+    use(inbox).pipe(
+      Effect.mapError(
+        (cause) =>
+          new StepFailed({ message: cause instanceof Error ? cause.message : String(cause) }),
+      ),
+    ),
+});
+
 export const resumeQueuedRuns = (): Step => ({ _tag: "ResumeQueuedRuns" });
 
 /** While `failing`, every event write fails with SQLITE_FULL, or with a constraint when "refused". */
@@ -194,7 +217,12 @@ export const reconcile = (
 export const turnStarts = (
   threadId: ThreadId,
   text?: string | RegExp,
-  options: { readonly provider?: ProviderOps; readonly model?: string } = {},
+  options: {
+    readonly provider?: ProviderOps;
+    readonly model?: string;
+    readonly isolated?: boolean;
+    readonly runtimeMode?: RuntimeMode;
+  } = {},
 ): ReadonlyArray<Step> => {
   const { startTurn } = options.provider ?? anyProvider;
   return [
@@ -202,6 +230,8 @@ export const turnStarts = (
       threadId,
       ...(text === undefined ? {} : { text }),
       ...(options.model === undefined ? {} : { model: options.model }),
+      ...(options.isolated === undefined ? {} : { isolated: options.isolated }),
+      ...(options.runtimeMode === undefined ? {} : { runtimeMode: options.runtimeMode }),
     }),
     succeed(startTurn),
     emit(ProviderEvents.turnRunning(threadId)),

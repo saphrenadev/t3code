@@ -276,6 +276,8 @@ export const make = (input: {
                 : [],
             model: turn.modelSelection.model,
             cwd: turn.runtimePolicy.cwd,
+            runtimeMode: turn.runtimePolicy.runtimeMode,
+            isolated: turn.runtimePolicy.peerIsolation !== undefined,
             providerThreadId: turn.providerThread.id,
             pendingBackgroundTaskIds: (turn.providerThread.pendingBackgroundTasks ?? []).map(
               (task) => task.taskId,

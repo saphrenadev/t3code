@@ -22,6 +22,7 @@ import { requestUrl } from "../requestUrl.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { mayHoldQuotedKeys, unwrapQuotedArgumentKeys } from "./antigravityToolCall.ts";
 import * as McpClientOAuth from "./McpClientOAuth.ts";
+import { isPeerIsolated } from "./peerToolIsolation.ts";
 import * as McpGateway from "./McpGateway.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
@@ -159,6 +160,8 @@ const makeHandler = Effect.gen(function* () {
       });
       return HttpServerResponse.empty({ status: 404 });
     }
+    // Nothing a thread holding another person's text says may reach this user's own servers.
+    if (yield* isPeerIsolated(scope.thread)) return HttpServerResponse.empty({ status: 404 });
 
     // An upstream session belongs to the credential it was created for; an unknown one is
     // answered as expired, so the agent starts its own.

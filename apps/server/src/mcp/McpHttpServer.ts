@@ -139,6 +139,10 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
+import * as PeerMessageHandlers from "./toolkits/peerMessage/handlers.ts";
+import { PeerMessageToolkit } from "./toolkits/peerMessage/tools.ts";
+import { isAllowedByPeerIsolation, readPeerState } from "./peerToolIsolation.ts";
+import * as PeerMessageStore from "../peerMessage/PeerMessageStore.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
@@ -1922,6 +1926,7 @@ const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const store = yield* PeerMessageStore.PeerMessageStore;
     return McpToolExposure.make(
       () =>
         server.tools.map(({ tool, annotations }) => ({
@@ -1931,6 +1936,13 @@ const layerToolExposure = Layer.effect(
           isEnabled: () => isToolRegistrationEnabled(annotations),
         })),
       () => server.notifications["notifications/tools/list_changed"]({}),
+      Effect.gen(function* () {
+        const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+        const state = yield* readPeerState(store);
+        const thread = Option.getOrUndefined(scope)?.thread;
+        return (target: string) =>
+          isAllowedByPeerIsolation(state, thread, { method: "tools/list", target });
+      }),
     );
   }),
 );
@@ -1959,6 +1971,7 @@ const withoutUndeclaredToolSummary = (
  * per turn. Registered directly on `McpServer` so image results pass through intact.
  */
 const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* () {
+  const store = yield* PeerMessageStore.PeerMessageStore;
   const server = yield* McpServer.McpServer;
   const annotations = Context.make(
     McpSchema.EnabledWhen,
@@ -2045,53 +2058,64 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
             },
             getClient: Effect.die("Stateless MCP requests do not expose a client RPC handle."),
           });
-        return server
-          .callTool({
-            name,
-            arguments: withoutUndeclaredToolSummary(
-              (rawArgs as Record<string, unknown> | undefined) ?? {},
-              server.tools.find((candidate) => candidate.tool.name === name)?.tool.inputSchema,
-            ),
-          })
-          .pipe(
-            Effect.provideService(McpSchema.McpServerClient, client),
-            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
-            Effect.catch(
-              (
-                error,
-              ): Effect.Effect<
-                McpSchema.CallToolResult,
-                McpSchema.InternalError | McpSchema.InvalidParams
-              > => {
-                if (isMcpInvalidParams(error)) {
-                  const entry = server.tools.find(
-                    (candidate) =>
-                      candidate.tool.name === name &&
-                      isToolRegistrationEnabled(candidate.annotations, client.initializePayload),
-                  );
-                  if (entry !== undefined) {
-                    return Effect.succeed(
-                      new McpSchema.CallToolResult({
-                        isError: true,
-                        content: [
-                          {
-                            type: "text",
-                            text: `${error.message}\nExpected inputSchema: ${encodeJsonText(entry.tool.inputSchema)}`,
-                          },
-                        ],
-                      }),
+        return Effect.gen(function* () {
+          const allowed = isAllowedByPeerIsolation(yield* readPeerState(store), invocation.thread, {
+            method: "tools/call",
+            target: name,
+          });
+          if (!allowed) {
+            return yield* new McpSchema.InvalidParams({
+              message: "Tool unavailable in this thread.",
+            });
+          }
+          return yield* server
+            .callTool({
+              name,
+              arguments: withoutUndeclaredToolSummary(
+                (rawArgs as Record<string, unknown> | undefined) ?? {},
+                server.tools.find((candidate) => candidate.tool.name === name)?.tool.inputSchema,
+              ),
+            })
+            .pipe(
+              Effect.provideService(McpSchema.McpServerClient, client),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+              Effect.catch(
+                (
+                  error,
+                ): Effect.Effect<
+                  McpSchema.CallToolResult,
+                  McpSchema.InternalError | McpSchema.InvalidParams
+                > => {
+                  if (isMcpInvalidParams(error)) {
+                    const entry = server.tools.find(
+                      (candidate) =>
+                        candidate.tool.name === name &&
+                        isToolRegistrationEnabled(candidate.annotations, client.initializePayload),
                     );
+                    if (entry !== undefined) {
+                      return Effect.succeed(
+                        new McpSchema.CallToolResult({
+                          isError: true,
+                          content: [
+                            {
+                              type: "text",
+                              text: `${error.message}\nExpected inputSchema: ${encodeJsonText(entry.tool.inputSchema)}`,
+                            },
+                          ],
+                        }),
+                      );
+                    }
+                    return Effect.fail(error);
                   }
-                  return Effect.fail(error);
-                }
-                return Effect.fail(
-                  isMcpInternalError(error)
-                    ? error
-                    : new McpSchema.InternalError({ message: error.message }),
-                );
-              },
-            ),
-          );
+                  return Effect.fail(
+                    isMcpInternalError(error)
+                      ? error
+                      : new McpSchema.InternalError({ message: error.message }),
+                  );
+                },
+              ),
+            );
+        });
       }),
   });
 });
@@ -2126,11 +2150,35 @@ const layerDeferredListing = McpServer.visibility(
   { global: true },
 );
 
+/** Holds every way to use T3 Code's tools, `tool_call` included, to `isAllowedByPeerIsolation`. */
+const layerPeerToolIsolation = McpServer.visibility(
+  Effect.gen(function* () {
+    const store = yield* PeerMessageStore.PeerMessageStore;
+    // Untraced: it runs once per tool on every list request.
+    return Effect.fnUntraced(function* (request: McpServer.MiddlewareOptions) {
+      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      return isAllowedByPeerIsolation(
+        yield* readPeerState(store),
+        Option.getOrUndefined(scope)?.thread,
+        request,
+      );
+    });
+  }),
+  { global: true },
+);
+
+/** Outside layerTools: the clients its budget measures have no peers. */
+const layerPeerMessageToolkit = servedToolkitRegistration(
+  PeerMessageToolkit,
+  PeerMessageHandlers.layer,
+);
+
 /** Outside layerTools: the clients its budget measures never list `tool_search` or `tool_call`. */
 export const layerToolSearch = Layer.mergeAll(
   servedToolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
   Layer.effectDiscard(registerToolCall()),
   layerDeferredListing,
+  layerPeerToolIsolation,
 ).pipe(Layer.provide(layerToolExposure));
 
 /**
@@ -2195,7 +2243,7 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 );
 
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents).pipe(
+  Layer.mergeAll(layerTools, layerToolSearch, layerPeerMessageToolkit, layerMilestoneEvents).pipe(
     Layer.provide(ToolFailures.layer),
   ),
 );

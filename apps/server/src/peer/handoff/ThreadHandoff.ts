@@ -4,7 +4,7 @@ import {
   TurnItemId,
   type EnvironmentId,
   type ProjectId,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
 import {
@@ -52,6 +52,7 @@ import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import { importedThreadId } from "../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import { withoutUnreadPeerMessages } from "../../peerMessage/unreadPeerMessages.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
@@ -548,6 +549,17 @@ const make = Effect.gen(function* () {
     const { createdBy, creationSource, scheduledTaskId, senderThreadId } = item;
     if (createdBy === "user" && scheduledTaskId === undefined) return undefined;
     let from = item.linkedSender;
+    if (from?.peerOwner !== undefined) {
+      // Only the source can verify the run. Keep the sender's name on later moves, but
+      // neither its pairing generation nor a reply address makes sense on another machine.
+      const { peerId, label, hopCount } = from.peerOwner;
+      from = {
+        environmentId: from.environmentId,
+        threadId: ThreadId.make(`peer-message:${peerId}:none`),
+        title: `${label}'s agent`,
+        peerOwner: { peerId, label, hopCount, answeredBeforeMove: true },
+      };
+    }
     if (from === undefined && senderThreadId !== undefined) {
       let title = titles.get(senderThreadId);
       if (title === undefined) {
@@ -566,7 +578,7 @@ const make = Effect.gen(function* () {
       ...(scheduledTaskId === undefined ? {} : { scheduledTaskId }),
       ...(from === undefined
         ? {}
-        : from.environmentId === destination.environmentId
+        : from.peerOwner === undefined && from.environmentId === destination.environmentId
           ? { senderThreadId: from.threadId }
           : { linkedSender: { ...from, receiverLabel: destination.label } }),
     };
@@ -578,10 +590,12 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     destination: MoveDestination,
   ) {
-    const newestFirst: Array<OrchestratorMcpImportedMessage> = [];
+    const shown: Array<
+      Extract<OrchestrationV2TurnItem, { type: "user_message" | "assistant_message" }>
+    > = [];
     const titles = new Map<ThreadId, string>();
     let beforePosition = Number.POSITIVE_INFINITY;
-    while (newestFirst.length < 2_000) {
+    while (shown.length < 2_000) {
       const page = yield* threads.getTimelinePage(threadId, {
         view: "messages",
         beforePosition,
@@ -594,21 +608,27 @@ const make = Effect.gen(function* () {
           item.text.trim() === ""
         )
           continue;
-        const context = item.type === "user_message" ? importableContext(item.context) : undefined;
-        const sender =
-          item.type === "user_message" ? yield* senderFor(item, destination, titles) : undefined;
-        newestFirst.push({
-          role: item.type === "user_message" ? ("user" as const) : ("assistant" as const),
-          text: item.text.slice(0, 200_000),
-          createdAt: DateTime.formatIso(item.startedAt ?? item.updatedAt),
-          ...(context ? { context } : {}),
-          ...(sender ? { sender } : {}),
-        });
+        shown.push(item);
       }
       if (!page.hasEarlier) break;
       beforePosition = page.items[0]!.position;
     }
-    return newestFirst;
+    // The copy there forgets which run a message was in, so only this side can tell.
+    return yield* Effect.forEach(
+      withoutUnreadPeerMessages(shown),
+      Effect.fnUntraced(function* (item) {
+        const sender =
+          item.type === "user_message" ? yield* senderFor(item, destination, titles) : undefined;
+        const context = item.type === "user_message" ? importableContext(item.context) : undefined;
+        return {
+          role: item.type === "user_message" ? "user" : "assistant",
+          text: item.text.slice(0, 200_000),
+          createdAt: DateTime.formatIso(item.startedAt ?? item.updatedAt),
+          ...(context ? { context } : {}),
+          ...(sender ? { sender } : {}),
+        } satisfies OrchestratorMcpImportedMessage;
+      }),
+    );
   });
 
   /** Picks the messages a move carries. Without context, its room goes to older messages. */

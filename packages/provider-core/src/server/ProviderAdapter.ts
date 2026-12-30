@@ -70,6 +70,13 @@ export const ProviderAdapterRuntimeWorkspace = Schema.Struct({
 });
 export type ProviderAdapterRuntimeWorkspace = typeof ProviderAdapterRuntimeWorkspace.Type;
 
+export const ProviderAdapterPeerIsolation = Schema.Struct({
+  /** Paths the agent may not read. Empty when the user let this peer use full access. */
+  deniedPaths: Schema.Array(Schema.String),
+  fullAccess: Schema.Boolean,
+});
+export type ProviderAdapterPeerIsolation = typeof ProviderAdapterPeerIsolation.Type;
+
 export const ProviderAdapterRuntimePolicy = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -88,6 +95,11 @@ export const ProviderAdapterRuntimePolicy = Schema.Struct({
    * A `Redacted` label names the account, so a renewed token is not taken for another login.
    */
   environment: Schema.optional(Schema.Record(Schema.String, Schema.Redacted(Schema.String))),
+  /**
+   * Set while the session holds text another person's agent sent. The adapter leaves out every
+   * tool, hook and setting it can that T3 Code did not add, and refuses the turn if it cannot.
+   */
+  peerIsolation: Schema.optional(ProviderAdapterPeerIsolation),
 });
 export type ProviderAdapterRuntimePolicy = typeof ProviderAdapterRuntimePolicy.Type;
 

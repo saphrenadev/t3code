@@ -11,9 +11,15 @@ import * as Effect from "effect/Effect";
  * freeze their toolbox per turn).
  */
 export const MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
-/** Sent on Codex's direct-only MCP registration so `tools/list` returns only its direct pair. */
+/** Sent on Codex's direct-only MCP registration so `tools/list` returns only its direct tools. */
 export const MCP_DIRECT_TOOLS_HEADER = "t3-direct-tools";
-export const CODEX_DIRECT_ONLY_T3_TOOLS = ["t3_thread_wait", "delegate_task"] as const;
+export const CODEX_DIRECT_ONLY_T3_TOOLS = [
+  "t3_thread_wait",
+  "delegate_task",
+  "t3_peer_list",
+  "t3_peer_read",
+  "t3_peer_send",
+] as const;
 export const CODEX_DIRECT_ONLY_T3_TOOL_SET: ReadonlySet<string> = new Set(
   CODEX_DIRECT_ONLY_T3_TOOLS,
 );
@@ -97,6 +103,28 @@ export interface McpProviderSessionConfig {
    */
   readonly gatewaySignInRequired?: (server: string) => Effect.Effect<boolean>;
 }
+
+/** The session without the user's servers, browser and device, for a turn that holds a peer's text. */
+export const withPeerIsolation = (
+  session: McpProviderSessionConfig | undefined,
+): McpProviderSessionConfig | undefined => {
+  if (session === undefined) return undefined;
+  const {
+    agentDeviceEnvironment: _device,
+    relayCommands: _relay,
+    refreshGatewayTools: _refresh,
+    capabilities = new Set<string>(),
+    ...rest
+  } = session;
+  return {
+    ...rest,
+    browserToolsAvailable: false,
+    capabilities: new Set(
+      [...capabilities].filter((capability) => capability !== "preview" && capability !== "device"),
+    ),
+    tools: { ...EMPTY_MCP_PROVIDER_SESSION_TOOLS, fingerprint: "peer" },
+  };
+};
 
 export function withAgentDeviceEnvironment(
   base: NodeJS.ProcessEnv,

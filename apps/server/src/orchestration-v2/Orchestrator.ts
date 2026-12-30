@@ -234,6 +234,9 @@ import {
   isUnreadSteer,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
+import { PeerRefusal, peerRefusal, type PeerAdmissionReads } from "../peerMessage/peerAdmission.ts";
+import * as PeerMessageStore from "../peerMessage/PeerMessageStore.ts";
+import { activeTaint, isPeerRun } from "../peerMessage/peerTaint.ts";
 import { EventSinkV2, type ReactorEventStream } from "./EventSink.ts";
 import {
   decideGuestMessageSend,
@@ -479,6 +482,28 @@ export class OrchestratorSteerBlockedByQuestionError extends Schema.TaggedError<
   }
 }
 
+/** A peer's message this thread does not take now. It never reached the database, so it can retry. */
+export class OrchestratorPeerMessageRefusedError extends Schema.TaggedError<OrchestratorPeerMessageRefusedError>()(
+  "OrchestratorPeerMessageRefusedError",
+  { commandId: CommandId, threadId: ThreadId, reason: PeerRefusal },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} does not take this peer message (${this.reason}).`;
+  }
+}
+
+/** What the owner asked for would take a peer's text out of the turn that keeps it isolated. */
+export class OrchestratorPeerTurnError extends Schema.TaggedError<OrchestratorPeerTurnError>()(
+  "OrchestratorPeerTurnError",
+  { commandId: CommandId, threadId: ThreadId, refused: Schema.Literals(["continue", "move"]) },
+) {
+  override get message(): string {
+    return this.refused === "continue"
+      ? "That turn answered someone else's agent. Send a message to continue."
+      : "This thread just answered someone else's agent. Send it a message first, then move it.";
+  }
+}
+
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 
 /** The ceiling refusal under however many dispatch errors wrapped it on the way out. */
@@ -559,6 +584,8 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorProviderSelectionBusyError,
   OrchestratorRuntimeModeAboveCeilingError,
   OrchestratorSteerBlockedByQuestionError,
+  OrchestratorPeerMessageRefusedError,
+  OrchestratorPeerTurnError,
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
@@ -1449,7 +1476,10 @@ function instanceDisabledForProject(
  * a reported reset still in the future; an unknown reset is lifted, as transient 429s are.
  */
 function usageLimitHoldsQueue(
-  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems" | "providerSessions">,
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems" | "providerSessions"> & {
+    /** Set when nothing resumes these limited runs, so the queue waits only for the reset. */
+    readonly peerRuns?: { readonly ids: ReadonlySet<RunId>; readonly heldAt: DateTime.Utc | null };
+  },
   providerInstanceId: ModelSelection["instanceId"],
   now?: DateTime.Utc,
 ): boolean {
@@ -1469,9 +1499,15 @@ function usageLimitHoldsQueue(
     latestSession?.lastError ?? null,
   );
   if (limited === null) return false;
+  const resetAt = latestRootProviderFailure(limited, projection.turnItems)?.resetAt;
+  if (projection.peerRuns?.ids.has(limited.id)) {
+    const { heldAt } = projection.peerRuns;
+    return (
+      heldAt !== null && resetAt != null && Date.parse(resetAt) > DateTime.toEpochMillis(heldAt)
+    );
+  }
   if (latestExecutedRun(projection.runs)?.id === limited.id) return true;
   if (now === undefined) return false;
-  const resetAt = latestRootProviderFailure(limited, projection.turnItems)?.resetAt;
   return resetAt != null && Date.parse(resetAt) > DateTime.toEpochMillis(now);
 }
 
@@ -2171,6 +2207,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
   const eventSink = yield* EventSinkV2;
+  const peerMessages = yield* PeerMessageStore.PeerMessageStore;
   const commandReceipts = yield* CommandReceiptStoreV2;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
@@ -3361,10 +3398,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
+      const ended = yield* withPeerFailures(projection, {
+        startedByUser: options?.userStarted === true,
+      });
       // A limited provider would fail and consume every waiting message.
       if (
         usageLimitHoldsQueue(
-          projection,
+          ended,
           queuedRun.providerInstanceId,
           options?.userStarted === true ? undefined : yield* DateTime.now,
         )
@@ -3376,10 +3416,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
       // Failed worktree creation would run queued work in the project checkout; wait for the user.
-      const failedRun = latestExecutedRun(projection.runs);
+      const failedRun = latestExecutedRun(ended.runs);
       const endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
       const failedRunId =
-        options?.latestRunEnded === true && failedRun?.status === "failed"
+        failedRun?.status === "failed" &&
+        (options?.latestRunEnded === true ||
+          (ended !== projection && failedRun.id === options?.endedRunId))
           ? failedRun.id
           : options?.failedRunId;
       const failureClass =
@@ -4301,6 +4343,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.catch((cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId)),
       ),
   );
+
+  const isEndedPeerRun = Effect.fnUntraced(function* (run: OrchestrationV2Run | null) {
+    if (run?.status !== "cancelled") return false;
+    const state = yield* peerMessages.get.pipe(Effect.option);
+    return Option.isSome(state) && isPeerRun(state.value, run);
+  });
+
+  /**
+   * A peer's failed run is stored as cancelled, which stock T3 leaves alone. The queue must still
+   * see the failure, or the owner's waiting messages would go to a broken or limited provider.
+   */
+  const withPeerFailures = Effect.fnUntraced(function* <
+    P extends Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems">,
+  >(projection: P, options?: { readonly startedByUser?: boolean }) {
+    const state = yield* peerMessages.get.pipe(Effect.option);
+    const ids = new Set<RunId>();
+    if (Option.isNone(state)) return projection;
+    const runs = projection.runs.map((run) => {
+      if (run.status !== "cancelled" || !isPeerRun(state.value, run)) return run;
+      const failed = { ...run, status: "failed" as const };
+      if (latestRootProviderFailure(failed, projection.turnItems) === null) return run;
+      ids.add(run.id);
+      return failed;
+    });
+    if (ids.size === 0) return projection;
+    const heldAt = options?.startedByUser === true ? null : yield* DateTime.now;
+    return { ...projection, runs, peerRuns: { ids, heldAt } };
+  });
 
   // A second pass starts the first run exempt from the provider failure hold.
   const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
@@ -10308,6 +10378,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
     const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
+    if (shouldQueue && command.linkedSender?.peerOwner !== undefined) {
+      return yield* new OrchestratorPeerMessageRefusedError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+        reason: "busy",
+      });
+    }
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.
@@ -14956,13 +15033,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? runs
         : runs.filter((run) => run.providerInstanceId === instanceId),
     );
-    if (latest?.status === "failed" && latest.providerInstanceId === instanceId) {
+    if (
+      latest?.providerInstanceId === instanceId &&
+      (latest.status === "failed" || (yield* isEndedPeerRun(latest)))
+    ) {
       const failure = yield* loadProjectionForCommand(command, ["turnItems", "providerSessions"], {
         turnItemTypes: ["error"],
         turnItemStatuses: ["failed"],
         turnItemRunId: latest.id,
       });
-      if (usageLimitHoldsQueue({ ...failure, runs }, instanceId, automaticStartAt)) {
+      const ended = yield* withPeerFailures(
+        { ...failure, runs },
+        { startedByUser: automaticStartAt === undefined },
+      );
+      if (usageLimitHoldsQueue(ended, instanceId, automaticStartAt)) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -15785,17 +15869,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // User work waiting behind a usage limit cannot start until the reset or the user acts.
     const latest = latestExecutedRun(projection.runs);
     const limitRecords =
-      userRuns.length === 0 || latest?.status !== "failed"
+      userRuns.length === 0 ||
+      latest === null ||
+      (latest.status !== "failed" && !(yield* isEndedPeerRun(latest)))
         ? null
         : yield* loadProjectionForCommand(command, ["turnItems", "providerSessions"], {
             turnItemTypes: ["error"],
             turnItemRunIds: [latest.id],
           });
+    const ended =
+      limitRecords === null
+        ? null
+        : yield* withPeerFailures({ ...limitRecords, runs: projection.runs });
     const heldBehindLimit =
-      limitRecords !== null &&
-      userRuns.every((run) =>
-        usageLimitHoldsQueue({ ...limitRecords, runs: projection.runs }, run.providerInstanceId),
-      );
+      ended !== null &&
+      userRuns.every((run) => usageLimitHoldsQueue(ended, run.providerInstanceId));
     if (userRuns.length > 0 && !heldBehindLimit) {
       return "has a queued run";
     }
@@ -18413,14 +18501,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
       const latest = latestExecutedRun(projection.runs);
-      if (waiting.length > 0 && latest?.status === "failed" && latest.ordinal > targetOrdinal) {
+      if (
+        waiting.length > 0 &&
+        latest !== null &&
+        latest.ordinal > targetOrdinal &&
+        (latest.status === "failed" || (yield* isEndedPeerRun(latest)))
+      ) {
         const failure = yield* loadProjectionForCommand(
           command,
           ["turnItems", "providerSessions"],
           { turnItemTypes: ["error"], turnItemStatuses: ["failed"], turnItemRunId: latest.id },
         );
         if (
-          usageLimitHoldsQueue({ ...failure, runs: projection.runs }, latest.providerInstanceId)
+          usageLimitHoldsQueue(
+            yield* withPeerFailures({ ...failure, runs: projection.runs }),
+            latest.providerInstanceId,
+          )
         ) {
           for (const run of waiting) {
             yield* emit(
@@ -20699,6 +20795,84 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
+  const peerAdmissionReads: PeerAdmissionReads<unknown, never> = {
+    thread: (threadId) => projectionStore.getThreadRecords(threadId, ["contextTransfers"]),
+    driver: (instanceId) =>
+      providerAdapters.get(instanceId).pipe(Effect.map((adapter) => adapter.driver)),
+  };
+
+  /** The other machine would go on without isolation, not knowing whose text the thread holds. */
+  const refuseTaintedMove = Effect.fn("orchestrationV2.dispatch.refuseTaintedMove")(function* (
+    command: DispatchCommand,
+  ) {
+    if (
+      command.type !== "thread.handoff.update" ||
+      (command.handoff?.state !== "pending" && command.handoff?.state !== "departing") ||
+      (command.expected !== null && command.expected !== "failed")
+    ) {
+      return;
+    }
+    const state = yield* peerMessages.get.pipe(Effect.option);
+    const { commandId, threadId } = command;
+    if (Option.isNone(state) || activeTaint(state.value, threadId) === null) return;
+    return yield* new OrchestratorPeerTurnError({ commandId, threadId, refused: "move" });
+  });
+
+  /**
+   * Runs before anything changes, under the thread's lock. A peer's message starts a turn on an
+   * idle thread that still takes it, or nothing: stock T3 would run a queued one with full access.
+   * A turn that answered a peer is never continued; the owner sends a message instead.
+   */
+  const refusePeerMessage = Effect.fn("orchestrationV2.dispatch.refusePeerMessage")(function* (
+    command: DispatchCommand,
+  ) {
+    if (command.type !== "message.dispatch") return;
+    const { commandId, threadId } = command;
+    const continued =
+      command.manualContinuationOfRunId ??
+      command.usageLimitContinuationOfRunId ??
+      command.restartContinuationOfRunId;
+    if (continued !== undefined) {
+      const state = yield* peerMessages.get.pipe(Effect.option);
+      if (Option.isSome(state) && isPeerRun(state.value, { id: continued, threadId })) {
+        return yield* new OrchestratorPeerTurnError({ commandId, threadId, refused: "continue" });
+      }
+    }
+    const owner = command.linkedSender?.peerOwner;
+    if (owner === undefined) return;
+    const refuse = (reason: PeerRefusal) =>
+      new OrchestratorPeerMessageRefusedError({ commandId, threadId, reason });
+    if (yield* peerMessages.onHold.pipe(mapDispatchError(command))) return yield* refuse("held");
+    const state = yield* peerMessages.get.pipe(mapDispatchError(command));
+    const queued = state.queue.find((each) => each.commandId === commandId);
+    // Only the delivery queue sends these, so a caller cannot name an owner of its own.
+    if (
+      queued === undefined ||
+      queued.threadId !== threadId ||
+      queued.text !== command.text ||
+      queued.owner.peerId !== owner.peerId ||
+      queued.owner.grantId !== owner.grantId ||
+      queued.owner.label !== owner.label ||
+      queued.owner.fromRead !== owner.fromRead ||
+      queued.owner.hopCount !== owner.hopCount ||
+      queued.owner.replyThreadId !== owner.replyThreadId ||
+      command.createdBy !== "agent" ||
+      command.creationSource !== "web" ||
+      command.dispatchMode.type !== "start_immediately" ||
+      command.attachments.length > 0
+    ) {
+      return yield* refuse("hidden");
+    }
+    const refusal = yield* peerRefusal(state, queued, peerAdmissionReads);
+    if (refusal !== undefined) return yield* refuse(refusal);
+    const { runs } = yield* projectionStore
+      .getThreadRecords(threadId, ["runs"], {
+        runStatuses: ["preparing", "queued", "starting", "running", "waiting"],
+      })
+      .pipe(mapDispatchError(command));
+    if (runs.length > 0) return yield* refuse("busy");
+  });
+
   /**
    * `cascadeIds` are the live threads a command cascades to, read under their locks: side chats and
    * subagents for a delete, side chats for an archive or unarchive. `launcher` is the thread whose
@@ -20739,6 +20913,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
+
+    yield* refusePeerMessage(command);
+    yield* refuseTaintedMove(command);
 
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
@@ -20809,7 +20986,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
-            cause._tag === "OrchestratorSteerBlockedByQuestionError"
+            cause._tag === "OrchestratorSteerBlockedByQuestionError" ||
+            (command.type === "message.dispatch" && command.linkedSender?.peerOwner !== undefined)
           ) {
             return yield* cause;
           }

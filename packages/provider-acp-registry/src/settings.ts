@@ -46,6 +46,11 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
+    // ACP doesn't expose where a program keeps its sessions. Owners can declare those
+    // locations in settings.json without giving peer turns access to the program.
+    historyPaths: Schema.optionalKey(Schema.Array(TrimmedString)).pipe(
+      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+    ),
     authMethodId: TrimmedString.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({

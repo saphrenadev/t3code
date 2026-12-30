@@ -10,6 +10,10 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "orchestrator_capabilities",
   "delegate_task",
   "task_status",
+  // An approval request reaches the person only from a call the client makes itself.
+  "t3_peer_list",
+  "t3_peer_read",
+  "t3_peer_send",
   TOOL_SEARCH,
 ]);
 
@@ -100,6 +104,8 @@ const utf8Bytes = (value: unknown): number => {
 export const make = (
   tools: () => ReadonlyArray<SearchableTool>,
   announceListChanged: () => Effect.Effect<void>,
+  // Resolve once per request, before scoring, counting, or registering any matches.
+  visibility?: Effect.Effect<(name: string) => boolean>,
 ) => {
   const loaded = new Map<string, Set<string>>();
   const load = (providerSessionId: string, names: ReadonlyArray<string>) => {
@@ -124,11 +130,13 @@ export const make = (
       ) {
         terms.push("schedule_task");
       }
+      const visible = visibility === undefined ? undefined : yield* visibility;
       const matches = tools()
         .filter(
           (tool) =>
             tool.name !== TOOL_SEARCH &&
             tool.name !== TOOL_CALL &&
+            (visible === undefined || visible(tool.name)) &&
             (tool.isEnabled === undefined || tool.isEnabled()),
         )
         .map((tool) => ({

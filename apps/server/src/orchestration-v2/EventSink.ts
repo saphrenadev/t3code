@@ -43,6 +43,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
+import * as PeerMessageStore from "../peerMessage/PeerMessageStore.ts";
+import { guardPeerEvents, isTaintedRun, type PeerTaintReads } from "../peerMessage/peerTaint.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
@@ -733,11 +735,53 @@ const layerBase: Layer.Layer<
       return rows.length > 0;
     });
 
-    const normalizeEvents = (
-      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    const peerMessages = yield* PeerMessageStore.PeerMessageStore;
+    const peerTaintReads: PeerTaintReads<unknown, never> = {
+      thread: (threadId) => projectionStore.getThreadRecords(threadId, ["contextTransfers"]),
+      message: (threadId, messageId) =>
+        projectionStore
+          .getMessagesById(threadId, [messageId])
+          .pipe(Effect.map((messages) => messages.get(messageId))),
+      hasOtherWork: (threadId, runId) =>
+        sql`
+          SELECT 1 FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId} AND run_id != ${runId}
+            AND status IN ('preparing', 'starting', 'running', 'waiting')
+          UNION ALL
+          SELECT 1 FROM orchestration_v2_projection_provider_threads
+          WHERE thread_id = ${threadId}
+            AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+          UNION ALL
+          SELECT 1 FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${threadId} AND origin = 'provider_native'
+            AND status IN ('pending', 'running', 'waiting')
+          LIMIT 1
+        `.pipe(Effect.map((rows) => rows.length > 0)),
+    };
+
+    // Stock T3 runs a saved continuation after a crash, so none is saved for a tainted run.
+    const enqueueEffects = Effect.fnUntraced(function* (
+      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>,
+    ) {
+      const continues = effects.some(({ request }) => request.type === "provider-runtime.continue");
+      const state = continues ? yield* peerMessages.get.pipe(Effect.option) : Option.none();
+      yield* effectOutbox.enqueue(
+        Option.isNone(state)
+          ? effects
+          : effects.filter(
+              ({ request, threadId }) =>
+                request.type !== "provider-runtime.continue" ||
+                !isTaintedRun(state.value, { id: request.sourceRunId, threadId }),
+            ),
+      );
+    });
+
+    const normalizeEvents = Effect.fnUntraced(function* (
+      proposed: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
       keepStoredContextUsage = false,
-    ) => {
+    ) {
+      const events = yield* guardPeerEvents(peerMessages, proposed, peerTaintReads);
       const runOrdinals = new Map(
         events.flatMap((event) =>
           event.type === "run.created" || event.type === "run.updated"
@@ -745,7 +789,7 @@ const layerBase: Layer.Layer<
             : [],
         ),
       );
-      return Effect.forEach(
+      return yield* Effect.forEach(
         events,
         (input) =>
           Effect.gen(function* (): Effect.fn.Return<OrchestrationV2DomainEvent, unknown> {
@@ -763,7 +807,7 @@ const layerBase: Layer.Layer<
           }),
         { concurrency: 1 },
       );
-    };
+    });
 
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -1025,7 +1069,7 @@ const layerBase: Layer.Layer<
             `;
           }
           const outcomes = yield* applyStoredEvents(committed);
-          yield* effectOutbox.enqueue(input.effects);
+          yield* enqueueEffects(input.effects);
           return { committed, outcomes };
         }).pipe(Effect.withTracerEnabled(false)),
         ({ committed, outcomes }) =>
@@ -1152,7 +1196,7 @@ const layerBase: Layer.Layer<
               input.threadId,
               input.cancelUnsettledEffects,
             );
-            yield* effectOutbox.enqueue(input.effects ?? []);
+            yield* enqueueEffects(input.effects ?? []);
             return { committed: true as const, storedEvents, outcomes, cancelledEffectIds };
           }),
           (result) =>
@@ -1499,7 +1543,7 @@ const layerBase: Layer.Layer<
             input.threadId,
             input.cancelUnsettledEffects,
           );
-          yield* effectOutbox.enqueue(input.effects);
+          yield* enqueueEffects(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,
             threadId: input.threadId,
