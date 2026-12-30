@@ -178,6 +178,25 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("refuses same-version activation immediately when the running launcher is stock", () =>
+  Effect.gen(function* () {
+    const host = new FakeLauncherProcess({
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      childVersion: "1.0.0",
+    });
+    const client = yield* makeClient(host, "1.0.0");
+    const failure = yield* client
+      .requestUpdate({
+        targetVersion: "1.0.0",
+        dbPath: "/tmp/state.sqlite",
+        hotfix: { from: "a".repeat(64), to: "b".repeat(64) },
+      })
+      .pipe(Effect.flip);
+    expect(failure).toMatchObject({ _tag: "ServiceLauncherRejectedError" });
+    expect(host.sent).toEqual([]);
+  }),
+);
+
 it.effect("returns the launcher-generated ID only after update acceptance", () =>
   Effect.gen(function* () {
     const host = new FakeLauncherProcess({

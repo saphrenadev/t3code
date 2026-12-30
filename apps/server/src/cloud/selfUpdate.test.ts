@@ -22,6 +22,10 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { createReleaseSigner } from "../../testkit/releaseSigning.ts";
+import { encodeForkIdentity, FORK_IDENTITY_FILE } from "./forkIdentity.ts";
+import { hotfixRuntimeName, hotfixStatePath, type HotfixRuntime } from "./serviceHotfix.ts";
+import { ReleaseSigningKeys } from "./releaseSignature.ts";
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -34,6 +38,8 @@ import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
 
 interface HarnessOptions {
+  readonly supportsHotfix?: boolean;
+  readonly reportedVersion?: string;
   readonly mode?: "web" | "desktop";
   readonly managed?: boolean;
   readonly launcherProtocol?: 3 | typeof SERVICE_LAUNCHER_PROTOCOL;
@@ -61,6 +67,7 @@ const alwaysOnHistory = new TextEncoder().encode(
 );
 
 const archiveBytes = new TextEncoder().encode("not really a tarball");
+const signer = createReleaseSigner();
 const releaseHttpClient = (
   order: string[],
   urls: string[],
@@ -70,17 +77,19 @@ const releaseHttpClient = (
   HttpClient.make((request) =>
     Effect.gen(function* () {
       urls.push(request.url);
-      if (request.url.endsWith("/SHA256SUMS")) {
+      const wantsSignature = request.url.endsWith("/SHA256SUMS.sig");
+      if (request.url.endsWith("/SHA256SUMS") || wantsSignature) {
         const digest = yield* Effect.promise(() => crypto.subtle.digest("SHA-256", archiveBytes));
         const hex = Array.from(new Uint8Array(digest), (byte) =>
           byte.toString(16).padStart(2, "0"),
         ).join("");
-        return HttpClientResponse.fromWeb(
-          request,
-          new Response(
-            versions.map((version) => `${hex}  t3-${version}-linux-x64.tar.gz\n`).join(""),
-          ),
-        );
+        const checksums = versions
+          .map((version) => `${hex}  t3-${version}-linux-x64.tar.gz\n`)
+          .join("");
+        const body = wantsSignature
+          ? yield* Effect.promise(async () => (await signer).sign(checksums))
+          : checksums;
+        return HttpClientResponse.fromWeb(request, new Response(body));
       }
       if (beforeDownload) yield* beforeDownload;
       order.push("download");
@@ -93,6 +102,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const signingKeys = [(yield* Effect.promise(() => signer)).key];
   const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-self-update-test-" });
   const order: string[] = [];
   const urls: string[] = [];
@@ -152,7 +162,11 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
         const result =
           blocked !== null
             ? { status: "blocked", ...blocked }
-            : { status: "ready", version: "1.1.0", launcherProtocol: Number(named) };
+            : {
+                status: "ready",
+                version: options.reportedVersion ?? "1.1.0",
+                launcherProtocol: Number(named),
+              };
         return {
           stdout: JSON.stringify(result),
           stderr: "",
@@ -168,6 +182,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   const managed = options.managed ?? true;
   const launcher = ServiceLauncherClient.ServiceLauncherClient.of({
     managed,
+    supportsHotfix: options.supportsHotfix ?? false,
     protocol: managed ? (options.launcherProtocol ?? SERVICE_LAUNCHER_PROTOCOL) : undefined,
     requestUpdate:
       options.requestUpdate ??
@@ -205,6 +220,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
     ),
     Effect.provideService(HostProcess.Platform, "linux"),
     Effect.provideService(HostProcess.Architecture, "x64"),
+    Effect.provideService(ReleaseSigningKeys, signingKeys),
     Effect.provide(
       Layer.merge(
         ServerConfig.layer({ ...config, mode: options.mode ?? "web" }),
@@ -212,7 +228,18 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
       ),
     ),
   );
-  return { selfUpdate, refusedUpdates, order, urls, baseDir, preflightProtocols };
+  return {
+    selfUpdate: {
+      ...selfUpdate,
+      update: (...args: Parameters<typeof selfUpdate.update>) =>
+        selfUpdate.update(...args).pipe(Effect.provideService(ReleaseSigningKeys, signingKeys)),
+    },
+    refusedUpdates,
+    order,
+    urls,
+    baseDir,
+    preflightProtocols,
+  };
 });
 
 it.layer(NodeServices.layer)("server self update", (it) => {
@@ -250,7 +277,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         expect(order).toEqual([]);
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        expect(yield* fs.readDirectory(path.join(baseDir, "runtime", "versions"))).toEqual([]);
+        expect(yield* fs.exists(path.join(baseDir, "runtime", "versions", "1.1.0"))).toBe(false);
         failDownload = false;
         expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
         expect(order).toEqual(["extract", "preflight", "accept"]);
@@ -383,6 +410,65 @@ it.layer(NodeServices.layer)("server self update", (it) => {
     }),
   );
 
+  it.effect(
+    "stages each signed rebuild beside the installed version and hands off only on request",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const version = packageJson.version;
+        const from = "b".repeat(64);
+        const transfers: string[] = [];
+        const selected: Pick<HotfixRuntime, "from" | "to">[] = [];
+        const { baseDir, selfUpdate } = yield* makeHarness({
+          supportsHotfix: true,
+          reportedVersion: version,
+          httpClient: releaseHttpClient(transfers, [], undefined, [version]),
+          requestUpdate: ({ hotfix }) =>
+            Effect.sync(() => {
+              if (hotfix) selected.push({ from: hotfix.from, to: hotfix.to });
+              return hotfix?.to ?? "";
+            }),
+        });
+        const versions = path.join(baseDir, "runtime", "versions");
+        const live = path.join(versions, version);
+        yield* fs.makeDirectory(live, { recursive: true });
+        yield* fs.writeFileString(path.join(live, ".install-complete"), version + "\n");
+        yield* fs.writeFileString(path.join(live, "t3"), "original");
+        yield* fs.writeFileString(
+          path.join(live, FORK_IDENTITY_FILE),
+          encodeForkIdentity(version, from),
+        );
+        for (const stageOnly of [true, true]) {
+          yield* selfUpdate.update({ targetVersion: version, stageOnly });
+          expect(selected).toEqual([]);
+          expect(yield* fs.exists(hotfixStatePath(baseDir))).toBe(false);
+          expect(yield* fs.readFileString(path.join(live, "t3"))).toBe("original");
+        }
+        const result = yield* selfUpdate.update({ targetVersion: version });
+        const to = result.updateId ?? "";
+        expect(to).toMatch(/^[0-9a-f]{64}$/);
+        const directory = hotfixRuntimeName(version, to);
+        expect(selected).toEqual([{ from, to }]);
+        expect(transfers).toEqual(["download"]);
+        expect(yield* fs.readFileString(path.join(versions, directory, FORK_IDENTITY_FILE))).toBe(
+          encodeForkIdentity(version, to),
+        );
+        expect(yield* fs.readFileString(path.join(live, FORK_IDENTITY_FILE))).toBe(
+          encodeForkIdentity(version, from),
+        );
+      }),
+  );
+
+  it.effect("refuses same-version activation on a stock launcher before downloading", () =>
+    Effect.gen(function* () {
+      const { selfUpdate, urls } = yield* makeHarness();
+      const failure = yield* Effect.flip(selfUpdate.update({ targetVersion: packageJson.version }));
+      expect(failure.reason).toContain("restart the fork service");
+      expect(urls).toEqual([]);
+    }),
+  );
+
   it.effect("stages the runtime without asking the launcher to restart", () =>
     Effect.gen(function* () {
       const { selfUpdate, order } = yield* makeHarness();
@@ -466,9 +552,23 @@ it.layer(NodeServices.layer)("server self update", (it) => {
           Stream.runHead,
           Effect.map(Option.getOrThrow),
         );
+      // The refusal can reach its subscriber before the background fiber finishes cleanup
+      // and schedules its next check. Advance only once the hourly timer actually exists.
+      const scheduled = TestClock.testClockWith((clock) =>
+        Effect.promise(() =>
+          expect
+            .poll(() => {
+              const { sleeps, timestamp } = clock.stateUnsafe();
+              return sleeps.some(([at]) => at - timestamp === 3_600_000);
+            })
+            .toBe(true),
+        ),
+      );
       yield* TestClock.adjust("1 minute");
       yield* refusedCount(1);
+      yield* scheduled;
       yield* TestClock.adjust("1 hour");
+      yield* scheduled;
       latest = "1.2.0";
       yield* TestClock.adjust("1 hour");
       expect(yield* refusedCount(2)).toEqual([

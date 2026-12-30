@@ -103,6 +103,24 @@ const serviceLauncherCommand = Command.make("__service-launcher").pipe(
   ),
 );
 
+// scripts/install.sh replaces a stock build with this fork's build of the same version.
+const swapRuntimeCommand = Command.make("__swap-runtime", {
+  staged: Argument.String("staged"),
+  installed: Argument.String("installed"),
+}).pipe(
+  Command.unlisted,
+  Command.withHandler(({ staged, installed }) =>
+    Effect.promise(() => import("./cloud/serviceHotfix.ts")).pipe(
+      Effect.flatMap(({ publishVerifiedRuntime }) =>
+        Effect.tryPromise({
+          try: () => publishVerifiedRuntime(staged, installed, true).then(() => undefined),
+          catch: (cause) => new CliError.UserError({ cause, userMessage: String(cause) }),
+        }),
+      ),
+    ),
+  ),
+);
+
 function makeSubcommandStub(
   name: string,
   description?: string,
@@ -143,6 +161,7 @@ type LoadedCliSubcommand =
   | typeof installCommand
   | typeof uninstallCommand
   | typeof serviceLauncherCommand
+  | typeof swapRuntimeCommand
   | typeof claudeHistoryCommand
   | typeof speechWorkerCommand
   | typeof sshHelperCommand
@@ -293,6 +312,7 @@ function makeSubcommandEntries(
       load: () => import("./cli/uninstall.ts").then((m) => m.uninstallCommand),
     },
     serviceLauncherCommand,
+    swapRuntimeCommand,
     {
       name: "__claude-history",
       unlisted: true,

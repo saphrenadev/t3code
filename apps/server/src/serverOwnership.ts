@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The ownership lock is a native SQLite handle held for the server's lifetime.
+import { hotfixIsUnfinished, readHotfixState } from "./cloud/serviceHotfix.ts";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -217,7 +218,11 @@ const checkBootService = Effect.fn("checkBootService")(
     if (version === undefined) return;
     // Even a protocol-4 launcher can crash before discarding its backup after exit 78.
     // A failed retry would restore that backup over writes made between children.
-    if (loaded && serviceStateHasPendingUpdate(state)) {
+    if (
+      loaded &&
+      (serviceStateHasPendingUpdate(state) ||
+        hotfixIsUnfinished(yield* Effect.promise(() => readHotfixState(baseDir))))
+    ) {
       return yield* new BootServiceUpdatingError({ baseDir });
     }
     // A deferred update names the staged runtime, so the loaded service may still predate

@@ -9,6 +9,21 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
+import packageJson from "../package.json" with { type: "json" };
+import { FORK_IDENTITY_FILE, parseForkIdentity } from "./cloud/forkIdentity.ts";
+import {
+  assertSelectionIdle,
+  hotfixRuntimeName,
+  selectionPath,
+  type HotfixRuntime,
+  encodeHotfixState,
+  exchangeDirectories,
+  hotfixIsUnfinished,
+  hotfixPlacement,
+  hotfixStatePath,
+  readHotfixState,
+  type HotfixState,
+} from "./cloud/serviceHotfix.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { isNoCopyOnWrite, markNoCopyOnWrite, onBtrfs, setNoCopyOnWrite } from "./noCopyOnWrite.ts";
@@ -72,7 +87,8 @@ const STATE_DIR_OWNED_EXIT_CODE = 78;
 const STATE_DIR_OWNER_POLL_MS = 30_000;
 
 type TerminalStatus = "committed" | "rolled-back" | "failed";
-type ChildRole = "active" | "trial";
+/** `hotfix` is the trial of a rebuild of the active version: no database backup, no new selection. */
+type ChildRole = "active" | "trial" | "hotfix";
 
 interface ManagedChild {
   readonly version: string;
@@ -268,7 +284,7 @@ const SERVICE_UNIT_PROGRAMS = [
   /(<Arguments>--headless "[^"<]*?[\\/]runtime[\\/]versions[\\/])([^\\/"<]+)([\\/]t3\.exe" "__service-launcher")/,
 ] as const;
 const SERVICE_UNIT_LAUNCHER_COPY =
-  /[\\/]runtime[\\/]launcher[\\/]t3<\/string>\s*<string>__service-launcher<\/string>/;
+  /^ExecStart=[^\r\n]*?[\\/]runtime[\\/]launcher[\\/]t3"?\s+"?__service-launcher\b|[\\/]runtime[\\/]launcher[\\/]t3<\/string>\s*<string>__service-launcher<\/string>/m;
 
 /**
  * The unit contents with their program pointed at `version`'s runtime. A unit
@@ -294,7 +310,9 @@ function repointServiceUnit(contents: string, version: string): string {
  * moves there once instead of changing with every update.
  */
 function launcherCopyServiceUnit(contents: string, version: string): string | undefined {
-  const program = SERVICE_UNIT_PROGRAMS[1];
+  const program = /^ExecStart=.*\s"?__service-launcher\b/m.test(contents)
+    ? SERVICE_UNIT_PROGRAMS[0]
+    : SERVICE_UNIT_PROGRAMS[1];
   const match = program.exec(contents);
   if (match === null) return SERVICE_UNIT_LAUNCHER_COPY.test(contents) ? contents : undefined;
   const [, prefix = "", current = "", suffix = ""] = match;
@@ -1437,10 +1455,107 @@ export async function publishServiceLauncher(
       await NodeFSP.chmod(entry, (await NodeFSP.stat(entryPath)).mode);
     }
     await NodeFSP.writeFile(sentinel, `${version}\n`);
+    const source = await forkIdentityText(NodePath.dirname(entryPath));
+    const stamp = parseForkIdentity(source, version);
+    if (source && !stamp) throw new Error("The runtime has an invalid release identity.");
+    const identity =
+      stamp === undefined
+        ? ""
+        : `${JSON.stringify({
+            ...stamp,
+            launcherSha256: await digestExecutable(entry),
+          })}\n`;
     await NodeFSP.rename(entry, NodePath.join(launcherDir, NodePath.basename(entryPath)));
+    await replaceFileDurably(NodePath.join(launcherDir, FORK_IDENTITY_FILE), identity);
     await NodeFSP.rename(sentinel, NodePath.join(launcherDir, ".install-complete"));
   } finally {
     await NodeFSP.rm(staging, { recursive: true, force: true });
+  }
+}
+
+const forkIdentityText = (directory: string): Promise<string> =>
+  NodeFSP.readFile(NodePath.join(directory, FORK_IDENTITY_FILE), "utf8").catch(() => "");
+
+async function digestExecutable(path: string) {
+  const hash = NodeCrypto.createHash("sha256");
+  for await (const chunk of NodeFS.createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+/** Check the copied executable too. A stock install can leave an old receipt next to it. */
+export async function launcherCopyMatchesRuntime(
+  launcherDir: string,
+  versionDir: string,
+): Promise<boolean> {
+  if (launcherDir === versionDir) return true;
+  const [copy, source] = await Promise.all([
+    forkIdentityText(launcherDir),
+    forkIdentityText(versionDir),
+  ]);
+  if (!copy && !source) return true;
+  const version = NodePath.basename(versionDir);
+  const installed = parseForkIdentity(source, version);
+  const launcher = parseForkIdentity(copy, version);
+  if (
+    !installed?.peerSupport ||
+    !launcher?.peerSupport ||
+    installed.archiveSha256 !== launcher.archiveSha256
+  )
+    return false;
+  const stamp = JSON.parse(copy) as { readonly launcherSha256?: unknown };
+  return (
+    typeof stamp.launcherSha256 === "string" &&
+    (await digestExecutable(NodePath.join(launcherDir, "t3")).catch(() => undefined)) ===
+      stamp.launcherSha256
+  );
+}
+
+/** Record a verified same-version candidate without changing service-state.json or SQLite.
+ * The launcher and the CLI use this same operation. No service manager calls under the lease. */
+export async function selectServiceHotfix(
+  baseDir: string,
+  hotfix: HotfixRuntime,
+  options: { readonly standalone?: boolean; readonly requestedAt?: number } = {},
+) {
+  const release = await acquireServiceSelectionLock(selectionPath(baseDir));
+  try {
+    const selected = await assertSelectionIdle(baseDir);
+    const { live, waiting, ready } = await hotfixPlacement(baseDir, hotfix);
+    if (
+      !ready ||
+      !(await runtimeExists(baseDir, hotfix.version)) ||
+      !(await NodeFSP.stat(NodePath.join(waiting, "t3")).catch(() => undefined))?.isFile()
+    )
+      throw new Error("The installed or staged build changed during the update.");
+    if (options.standalone) {
+      if (await stateDirOwned(baseDir))
+        throw new Error("A server is running. Stop it before trying again.");
+      exchangeDirectories(waiting, live, waiting);
+      await syncDirectory(NodePath.dirname(live));
+      await NodeFSP.rm(waiting, { recursive: true, force: true }).catch(() => undefined);
+      return;
+    }
+    if (selected?.activeVersion !== hotfix.version)
+      throw new Error("The selected service version changed.");
+    const launcher = serviceLauncherDir(baseDir);
+    if (
+      !(await launcherCopyMatchesRuntime(launcher, live)) ||
+      (
+        await NodeFSP.readFile(NodePath.join(launcher, ".install-complete"), "utf8").catch(() => "")
+      ).trim() !== hotfix.version
+    )
+      throw new Error("Install and restart the fork service before updating this build.");
+    if (
+      options.requestedAt !== undefined &&
+      performance.now() - options.requestedAt >= UPDATE_SELECTION_BUDGET_MS
+    )
+      throw new Error("Preparing the update took too long. Retry the update.");
+    await replaceFileDurably(
+      hotfixStatePath(baseDir),
+      encodeHotfixState({ ...hotfix, phase: "staged" }),
+    );
+  } finally {
+    release();
   }
 }
 
@@ -1450,8 +1565,11 @@ async function refreshServiceLauncher(baseDir: string, version: string): Promise
   const current = (
     await NodeFSP.readFile(NodePath.join(launcherDir, ".install-complete"), "utf8").catch(() => "")
   ).trim();
-  if (isExactServiceVersion(current) && compareExactServiceVersions(current, version) >= 0) return;
-  await publishServiceLauncher(launcherDir, runtimePaths(baseDir, version).entryPath, version);
+  const { entryPath, versionDir } = runtimePaths(baseDir, version);
+  const order = isExactServiceVersion(current) ? compareExactServiceVersions(current, version) : -1;
+  if (order > 0) return;
+  if (order === 0 && (await launcherCopyMatchesRuntime(launcherDir, versionDir))) return;
+  await publishServiceLauncher(launcherDir, entryPath, version);
 }
 
 // An exclusive SQLite transaction, like the server's owner lock: the OS drops it when the holder dies.
@@ -1567,6 +1685,8 @@ export class Launcher {
   readonly #writeLog: ((line: string) => void) | undefined;
   readonly #onChildSpawn: ((child: NodeChildProcess.ChildProcess) => void) | undefined;
   readonly #removeBackupStaging: ((stagingDir: string) => Promise<void>) | undefined;
+  readonly #exchangeDirectories: typeof exchangeDirectories;
+  #hotfix: HotfixState | undefined;
   readonly #lockPath: string | undefined;
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
@@ -1585,6 +1705,7 @@ export class Launcher {
       readonly writeLog?: (line: string) => void;
       readonly onChildSpawn?: (child: NodeChildProcess.ChildProcess) => void;
       readonly removeBackupStaging?: (stagingDir: string) => Promise<void>;
+      readonly exchangeDirectories?: typeof exchangeDirectories;
       /** Makes this the only launcher for its home; a replacement waits for the one stopping. */
       readonly lockPath?: string;
       /** Windows `kill()` is TerminateProcess, which skips the server's shutdown finalizers. */
@@ -1601,6 +1722,7 @@ export class Launcher {
     this.#writeLog = options.writeLog;
     this.#onChildSpawn = options.onChildSpawn;
     this.#removeBackupStaging = options.removeBackupStaging;
+    this.#exchangeDirectories = options.exchangeDirectories ?? exchangeDirectories;
     this.#lockPath = options.lockPath;
     // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
     this.#stopChildOverIpc = options.stopChildOverIpc ?? process.platform === "win32";
@@ -1785,6 +1907,9 @@ export class Launcher {
   async #selectState(next: ServiceState, requestedAt?: number): Promise<void> {
     const release = await acquireServiceSelectionLock(this.#statePath);
     try {
+      if (hotfixIsUnfinished(await readHotfixState(this.#baseDir))) {
+        throw new Error("A rebuild is already waiting for the background service.");
+      }
       const selected = await readServiceState(this.#statePath);
       const restartPending = restartPendingPath(this.#baseDir);
       // A local install that deferred its restart selects its version and leaves the marker;
@@ -1826,6 +1951,12 @@ export class Launcher {
 
   async #recover(): Promise<void> {
     await this.#claimServing();
+    if (process.execPath === NodePath.join(serviceLauncherDir(this.#baseDir), "t3")) {
+      await replaceFileDurably(
+        NodePath.join(serviceLauncherDir(this.#baseDir), ".running-version"),
+        JSON.stringify({ pid: process.pid, version: packageJson.version }) + "\n",
+      );
+    }
     // Clear old stop markers to preserve future tunnels; clear restart-pending only for the awaited version to avoid CLI races.
     await NodeFSP.rm(stopMarkerPath(this.#baseDir), { force: true }).catch(() => undefined);
     const restartPending = restartPendingPath(this.#baseDir);
@@ -1864,9 +1995,11 @@ export class Launcher {
         await this.#retainDatabaseBackup(update.id, update.reason ?? update.status);
       }
       try {
-        await this.#startChild(this.#state.activeVersion, "active", update);
+        await this.#startActive(update);
       } finally {
-        if (update !== undefined) await this.#repointServiceUnit(this.#state.activeVersion);
+        const latest = await readHotfixState(this.#baseDir);
+        if (!hotfixIsUnfinished(latest) && (update !== undefined || latest?.phase === "committed"))
+          await this.#repointServiceUnit(this.#state.activeVersion);
       }
       return;
     }
@@ -1920,8 +2053,10 @@ export class Launcher {
     const context: ServiceLauncherContext = {
       protocol: SERVICE_LAUNCHER_PROTOCOL,
       childVersion: version,
+      launcherVersion: packageJson.version,
       ...(update === undefined ? {} : { update }),
       waitsForMigrations: true,
+      ...(role === "hotfix" && this.#hotfix !== undefined ? { hotfixId: this.#hotfix.to } : {}),
     };
     const spawnArguments = runtimeSpawnArguments(paths);
     const appendStdout = this.#output === undefined && isRegularFile(1);
@@ -1966,7 +2101,7 @@ export class Launcher {
       this.#enqueue(() => this.#handleExit(managed, code, signal)),
     );
 
-    if (role === "trial") this.#armPreparedTimeout(managed);
+    if (role !== "active") this.#armPreparedTimeout(managed);
   }
 
   #armPreparedTimeout(child: ManagedChild): void {
@@ -1983,16 +2118,17 @@ export class Launcher {
     receivedAt: number,
   ): Promise<void> {
     if (this.#child !== child || this.#stopping) return;
-    if (message.type === "request-update") {
+    if (message.type === "request-update" || message.type === "request-hotfix-update") {
       await this.#handleUpdateRequest(child, message, receivedAt);
       return;
     }
     if (message.type === "migrating") {
       const pending = this.#state.update;
       if (
-        child.role === "trial" &&
-        pending?.status === "pending" &&
-        pending.id === message.updateId
+        (child.role === "trial" &&
+          pending?.status === "pending" &&
+          pending.id === message.updateId) ||
+        (child.role === "hotfix" && this.#hotfix?.to === message.updateId)
       ) {
         this.#armPreparedTimeout(child);
       }
@@ -2003,7 +2139,10 @@ export class Launcher {
 
   async #handleUpdateRequest(
     child: ManagedChild,
-    message: Extract<ServiceLauncherChildMessage, { readonly type: "request-update" }>,
+    message: Extract<
+      ServiceLauncherChildMessage,
+      { readonly type: "request-update" | "request-hotfix-update" }
+    >,
     receivedAt: number,
   ): Promise<void> {
     // Replies have no request id. A late rejection could reach a subsequent retry.
@@ -2028,6 +2167,39 @@ export class Launcher {
     }
     if (!isExactServiceVersion(message.targetVersion)) {
       await reject("The requested target is not an exact version.");
+      return;
+    }
+    if (message.type === "request-hotfix-update") {
+      if (message.targetVersion !== child.version) return reject("The running version changed.");
+      try {
+        await selectServiceHotfix(
+          this.#baseDir,
+          {
+            version: child.version,
+            from: message.from,
+            to: message.to,
+            directory: hotfixRuntimeName(child.version, message.to),
+          },
+          { requestedAt: receivedAt },
+        );
+      } catch (cause) {
+        await reject(cause instanceof Error ? cause.message : "Could not stage this rebuild.");
+        return;
+      }
+      await sendMessage(child.process, { type: "update-accepted", updateId: message.to }).catch(
+        () => undefined,
+      );
+      this.#timer = setTimeout(
+        () =>
+          this.#enqueue(async () => {
+            if (this.#child !== child || this.#stopping) return;
+            this.#timer = undefined;
+            this.#child = null;
+            await this.#terminate(child.process);
+            await this.#startActive(this.#state.update);
+          }),
+        HANDOFF_DELAY_MS,
+      );
       return;
     }
     if (compareExactServiceVersions(message.targetVersion, child.version) <= 0) {
@@ -2100,7 +2272,27 @@ export class Launcher {
     await this.#startTrial(pending);
   }
 
+  async #handleHotfixPrepared(child: ManagedChild, id: string): Promise<void> {
+    const hotfix = this.#hotfix;
+    if (hotfix === undefined || hotfix.to !== id) {
+      await this.#returnFromHotfix("invalid-prepared", child);
+      return;
+    }
+    this.#clearTimer();
+    await this.#settleHotfix(hotfix, "committed");
+    child.role = "active";
+    try {
+      await sendMessage(child.process, { type: "committed", updateId: id }).catch(() => undefined);
+    } finally {
+      await this.#repointServiceUnit(hotfix.version);
+    }
+  }
+
   async #handlePrepared(child: ManagedChild, updateId: string): Promise<void> {
+    if (child.role === "hotfix") {
+      await this.#handleHotfixPrepared(child, updateId);
+      return;
+    }
     const pending = this.#state.update;
     if (
       child.role !== "trial" ||
@@ -2184,6 +2376,11 @@ export class Launcher {
 
   async #handlePreparedTimeout(child: ManagedChild): Promise<void> {
     const pending = this.#state.update;
+    if (this.#child === child && child.role === "hotfix") {
+      this.#timer = undefined;
+      await this.#returnFromHotfix("prepared-timeout", child);
+      return;
+    }
     if (this.#child !== child || child.role !== "trial" || pending?.status !== "pending") {
       return;
     }
@@ -2199,7 +2396,14 @@ export class Launcher {
     if (this.#child !== child || this.#stopping) return;
     this.#child = null;
     if (code === STATE_DIR_OWNED_EXIT_CODE) {
+      this.#clearTimer();
+      if (this.#hotfix !== undefined) await this.#revertHotfix(this.#hotfix, "state-dir-owned");
       await this.#idleWhileStateDirOwned();
+      return;
+    }
+    if (child.role === "hotfix") {
+      this.#clearTimer();
+      await this.#returnFromHotfix(`candidate-exited:${String(code ?? signal ?? "unknown")}`);
       return;
     }
     if (child.role === "trial") {
@@ -2281,7 +2485,130 @@ export class Launcher {
     this.#log("[service-launcher] The T3 home is free again. Starting the server.\n");
     const update = this.#state.update;
     if (update?.status === "pending") await this.#startTrial(update);
-    else await this.#startChild(this.#state.activeVersion, "active", update);
+    else await this.#startActive(update);
+  }
+
+  /** Starts the selected version, first putting a waiting rebuild of it in place. */
+  async #startActive(update: ServiceUpdateRecord | undefined): Promise<void> {
+    const hotfix = await readHotfixState(this.#baseDir);
+    if (!hotfixIsUnfinished(hotfix)) {
+      // A retry may already have staged this digest again. Only prune old abandoned
+      // staging directories after the normal grace period.
+      await this.#startChild(this.#state.activeVersion, "active", update);
+      return;
+    }
+    if (hotfix.version !== this.#state.activeVersion) {
+      await this.#settleHotfix(hotfix, "rolled-back", "another-version-selected");
+      await this.#startChild(this.#state.activeVersion, "active", update);
+      return;
+    }
+    if (await stateDirOwned(this.#baseDir)) {
+      // Only an applied one has to go back: the other server must not outlive a build nobody tried.
+      if (hotfix.phase === "swapped" || (await hotfixPlacement(this.#baseDir, hotfix)).applied)
+        await this.#revertHotfix(hotfix, "state-dir-owned");
+      await this.#idleWhileStateDirOwned();
+      return;
+    }
+    const { live, waiting, ready, applied, reversible } = await hotfixPlacement(
+      this.#baseDir,
+      hotfix,
+    );
+    if (applied && !reversible) {
+      throw new Error(
+        "Cannot try the replacement build without the previous runtime for rollback.",
+      );
+    }
+    if (ready && hotfix.phase === "staged") {
+      try {
+        this.#exchangeDirectories(waiting, live, waiting);
+        await syncDirectory(NodePath.dirname(live));
+      } catch (error) {
+        await this.#settleHotfix(
+          hotfix,
+          "rolled-back",
+          error instanceof Error ? error.message : String(error),
+        );
+        await this.#startChild(this.#state.activeVersion, "active", update);
+        return;
+      }
+    } else if (!applied) {
+      // A crash while going back, or files someone else changed: keep what is installed.
+      await this.#settleHotfix(
+        hotfix,
+        "rolled-back",
+        ready ? "trial-interrupted" : "unexpected-runtime",
+      );
+      await this.#startChild(this.#state.activeVersion, "active", update);
+      return;
+    }
+    const swapped = await this.#writeHotfix(hotfix, "swapped");
+    try {
+      await this.#startChild(swapped.version, "hotfix", update);
+    } catch {
+      await this.#revertHotfix(swapped, "candidate-start-failed");
+      await this.#startChild(this.#state.activeVersion, "active", update);
+    }
+  }
+
+  async #writeHotfix(
+    hotfix: HotfixState,
+    phase: HotfixState["phase"],
+    reason?: string,
+  ): Promise<HotfixState> {
+    const next: HotfixState = { ...hotfix, phase, ...(reason === undefined ? {} : { reason }) };
+    await replaceFileDurably(hotfixStatePath(this.#baseDir), encodeHotfixState(next));
+    this.#hotfix = hotfixIsUnfinished(next) ? next : undefined;
+    return next;
+  }
+
+  async #settleHotfix(
+    hotfix: HotfixState,
+    phase: "committed" | "rolled-back",
+    reason?: string,
+  ): Promise<void> {
+    const release = await acquireServiceSelectionLock(this.#statePath);
+    try {
+      // A second install can reserve the same directory as soon as it sees a terminal phase.
+      await this.#writeHotfix(hotfix, phase, reason);
+      await this.#removeHotfixRuntime(hotfix);
+    } finally {
+      release();
+    }
+    this.#log(
+      `[service-launcher] Rebuild of t3@${hotfix.version} ${phase}${reason === undefined ? "" : ` (${reason})`}.\n`,
+    );
+  }
+
+  #removeHotfixRuntime(hotfix: HotfixState): Promise<void> {
+    return NodeFSP.rm(NodePath.join(this.#baseDir, "runtime", "versions", hotfix.directory), {
+      recursive: true,
+      force: true,
+    }).catch(() => undefined);
+  }
+
+  /** Puts the replaced build back. The database stays: a rebuild never changes its schema. */
+  async #revertHotfix(hotfix: HotfixState, reason: string): Promise<void> {
+    const { live, waiting, reversible, applied } = await hotfixPlacement(this.#baseDir, hotfix);
+    if (!reversible && applied) {
+      throw new Error("Cannot roll back the replacement build without the previous runtime.");
+    }
+    if (reversible) {
+      this.#exchangeDirectories(waiting, live, waiting);
+      await syncDirectory(NodePath.dirname(live));
+    }
+    await this.#settleHotfix(hotfix, "rolled-back", reason);
+  }
+
+  async #returnFromHotfix(reason: string, child?: ManagedChild): Promise<void> {
+    const hotfix = this.#hotfix;
+    if (hotfix === undefined) throw new Error("Hotfix trial ended without matching state.");
+    if (child !== undefined) {
+      this.#child = null;
+      await this.#terminate(child.process);
+    }
+    await this.#revertHotfix(hotfix, reason);
+    if (await stateDirOwned(this.#baseDir)) return this.#idleWhileStateDirOwned();
+    await this.#startChild(this.#state.activeVersion, "active", this.#state.update);
   }
 
   // Only a durable rollback can retire the snapshot from crash recovery.

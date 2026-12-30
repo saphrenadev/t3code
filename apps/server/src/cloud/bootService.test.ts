@@ -1,3 +1,4 @@
+import { cachedRelease, cachedReleaseKeys } from "../../testkit/releaseSigning.ts";
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts/desktopBootstrap";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -17,6 +18,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { restoreMarkerPath, serviceLauncherLockPath } from "../serviceLauncher.ts";
+import { encodeForkIdentity, FORK_IDENTITY_FILE } from "./forkIdentity.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import { runServicePreflight } from "./servicePreflight.ts";
@@ -91,6 +93,10 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   yield* fs.makeDirectory(path.dirname(runtime.entryPath), { recursive: true });
   yield* fs.writeFileString(runtime.entryPath, "#!/bin/sh\n", { mode: 0o755 });
   yield* fs.writeFileString(runtime.sentinelPath, "1.2.3\n");
+  yield* fs.writeFileString(
+    path.join(runtime.versionDir, FORK_IDENTITY_FILE),
+    encodeForkIdentity("1.2.3", "0".repeat(64)),
+  );
 
   const markersAtStop: boolean[] = [];
   const markersAtPreparation: boolean[] = [];
@@ -286,6 +292,10 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       yield* fs.makeDirectory(path.dirname(paths.entryPath), { recursive: true });
       yield* fs.writeFileString(paths.entryPath, "#!/bin/sh\n", { mode: 0o755 });
       yield* fs.writeFileString(paths.sentinelPath, `${cliVersion}\n`);
+      yield* fs.writeFileString(
+        path.join(paths.versionDir, FORK_IDENTITY_FILE),
+        encodeForkIdentity(cliVersion, "0".repeat(64)),
+      );
       return yield* BootService.make({
         baseDir: serviceBaseDir,
         logsDir: path.join(serviceBaseDir, "userdata", "logs"),
@@ -297,12 +307,10 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       Effect.provide(
         Layer.mergeAll(
           Layer.succeed(HostProcess.Platform, platform),
+          Layer.succeed(HostProcess.Architecture, platform === "darwin" ? "arm64" : "x64"),
           Layer.succeed(HostProcess.UserId, underSudo ? 0 : 501),
           Layer.succeed(HostProcess.ExecutablePath, hostExecPath),
-          Layer.succeed(
-            HttpClient.HttpClient,
-            HttpClient.make(() => Effect.die("no release download expected")),
-          ),
+          Layer.succeed(HttpClient.HttpClient, cachedRelease(cliVersion)),
           ConfigProvider.layer(
             ConfigProvider.fromEnv({
               env: {
@@ -352,7 +360,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   };
 });
 
-it.layer(NodeServices.layer)("boot service install", (it) => {
+it.layer(Layer.merge(NodeServices.layer, cachedReleaseKeys))("boot service install", (it) => {
   it.effect("refuses an incompatible runtime before stopping or replacing the service", () =>
     Effect.gen(function* () {
       const { service, fs, baseDir, statePath, markersAtStop } = yield* makeHarness();
@@ -472,11 +480,13 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           Effect.provideService(Clock.Clock, {
             ...clock,
             sleep: (duration) =>
-              Effect.sync(() => {
-                if (waited.push(Duration.toMillis(duration)) === 3) {
-                  control.managerReachable = true;
-                }
-              }),
+              Duration.toMillis(duration) !== 500
+                ? clock.sleep(duration)
+                : Effect.sync(() => {
+                    if (waited.push(Duration.toMillis(duration)) === 3) {
+                      control.managerReachable = true;
+                    }
+                  }),
           }),
         );
 
@@ -527,8 +537,12 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           : setting === "manager-only"
             ? path.join(configRoot, "config root")
             : undefined;
-      const { service, makeService, home, statePath, timeouts, runtime, control } =
-        yield* makeHarness("linux", undefined, xdgConfigHome, managerXdgConfigHome);
+      const { service, makeService, home, statePath, timeouts, control } = yield* makeHarness(
+        "linux",
+        undefined,
+        xdgConfigHome,
+        managerXdgConfigHome,
+      );
       const unitPath = path.join(
         setting === "relocated" || setting === "manager-only" || setting === "manager-unavailable"
           ? path.join(configRoot, "config root")
@@ -551,10 +565,11 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         protocol: SERVICE_LAUNCHER_PROTOCOL,
         activeVersion: "1.2.3",
       });
-      expect(plan.program).toEqual([runtime.entryPath, "__service-launcher"]);
+      const launcher = path.join(plan.baseDir, "runtime", "launcher", "t3");
+      expect(plan.program).toEqual([launcher, "__service-launcher"]);
       const unit = yield* fs.readFileString(plan.unitPath);
       expect(unit).not.toContain("T3CODE_INSTALL_BIN_DIR");
-      expect(unit).toContain(`ExecStart=${runtime.entryPath} __service-launcher`);
+      expect(unit).toContain(`ExecStart=${launcher} __service-launcher`);
       expect(unit).not.toContain("ManagedOOMPreference=");
       expect(yield* service.status).toMatchObject({
         current: true,
@@ -586,6 +601,19 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       expect(timeouts.get("systemctl --user disable --now t3code.service")).toEqual(
         Duration.seconds(120),
       );
+    }),
+  );
+
+  it.effect("rejects a replaced fixed launcher even when its version and receipt remain", () =>
+    Effect.gen(function* () {
+      const { service, fs, baseDir } = yield* makeHarness();
+      const path = yield* Path.Path;
+      yield* service.install();
+      expect((yield* service.status).current).toBe(true);
+      yield* fs.writeFileString(path.join(baseDir, "runtime", "launcher", "t3"), "different");
+      expect((yield* service.status).current).toBe(false);
+      yield* service.install();
+      expect((yield* service.status).current).toBe(true);
     }),
   );
 
@@ -754,7 +782,10 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.4",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/t3");
+        expect(yield* fs.readFileString(plan.unitPath)).toContain("runtime/launcher/t3");
+        expect(
+          yield* fs.readFileString(path.join(baseDir, "runtime", "launcher", ".install-complete")),
+        ).toBe("1.2.4\n");
         expect(
           commands.filter(
             (command) => command.startsWith("systemctl ") && !command.includes("show-environment"),
@@ -775,7 +806,10 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.5",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.5/t3");
+        expect(yield* fs.readFileString(plan.unitPath)).toContain("runtime/launcher/t3");
+        expect(
+          yield* fs.readFileString(path.join(baseDir, "runtime", "launcher", ".install-complete")),
+        ).toBe("1.2.5\n");
         expect((yield* latest.status).current).toBe(true);
         expect(
           yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),

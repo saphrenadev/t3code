@@ -21,9 +21,11 @@ import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
+import { hotfixIsUnfinished, readHotfixState } from "./serviceHotfix.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 import {
+  launcherCopyMatchesRuntime,
   publishServiceLauncher,
   restoreMarkerPath,
   serviceLauncherDir,
@@ -409,6 +411,7 @@ export const installedBootServiceLogPath = Effect.fn("cloud.boot_service.install
 );
 
 function systemdManager(input: {
+  readonly baseDir: string;
   readonly path: Path.Path;
   readonly unitDir: string;
 }): BootServiceManager {
@@ -444,6 +447,7 @@ function systemdManager(input: {
   ];
   return {
     kind: "systemd",
+    launcherDir: serviceLauncherDir(input.baseDir),
     unitPath,
     render: renderBootServiceUnit,
     stop: [
@@ -654,6 +658,7 @@ function selectBootServiceManager(input: {
   }
   if (input.platform === "linux") {
     return systemdManager({
+      baseDir: input.baseDir,
       path: input.path,
       unitDir:
         input.systemdUnitDir ??
@@ -1598,12 +1603,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     );
   });
 
+  const hotfixPending = Effect.promise(() => readHotfixState(input.baseDir)).pipe(
+    Effect.map(hotfixIsUnfinished),
+  );
+
   const install = Effect.fn("cloud.boot_service.install")(function* (options?: {
     readonly allowDowngrade?: boolean;
     readonly start?: boolean;
     readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
   }) {
     let manager = yield* requireManager;
+    if (yield* hotfixPending) return yield* new BootServiceUpdatePendingError({});
     if (manager.kind === "systemd" && systemdUnsafeValue(plan)) {
       return yield* new BootServiceBaseDirUnsupportedError({ baseDir: input.baseDir });
     }
@@ -1741,6 +1751,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       withSelectionLock(
         unitPath,
         Effect.gen(function* () {
+          if (yield* hotfixPending) return yield* new BootServiceUpdatePendingError({});
           const currentlyInstalled = yield* fs.exists(unitPath);
           const previousStateText = yield* fs.readFileString(statePath).pipe(Effect.option);
           if (Option.isSome(previousStateText)) {
@@ -1996,7 +2007,15 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const [unit, runtimeIsCurrent, launcherIsCurrent, stateText] = yield* Effect.all([
       readUnit(),
       runtimeCurrent(runtimePaths),
-      runtimeCurrent(launcherPaths),
+      runtimeCurrent(launcherPaths).pipe(
+        Effect.flatMap((isCurrent) =>
+          isCurrent
+            ? Effect.promise(() =>
+                launcherCopyMatchesRuntime(launcherPaths.versionDir, runtimePaths.versionDir),
+              )
+            : Effect.succeed(false),
+        ),
+      ),
       fs.readFileString(statePath).pipe(Effect.option),
     ]);
     const state = Option.isSome(stateText) ? parseServiceState(stateText.value) : undefined;
@@ -2020,7 +2039,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         : manager.kind === "schtasks"
           ? [...(yield* readSchtasksProblems(Option.some(unit)))]
           : [...(yield* readLaunchdProblems())];
-    if (yield* fs.exists(restartPendingPath)) problems.push("restart-pending");
+    if ((yield* fs.exists(restartPendingPath)) || (yield* hotfixPending))
+      problems.push("restart-pending");
     return {
       supported: true,
       installed: true,

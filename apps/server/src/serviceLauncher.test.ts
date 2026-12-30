@@ -461,7 +461,10 @@ setInterval(() => {}, 1_000);
           expect(runLauncher(root)).rejects.toThrow("Active child exited unexpectedly (0)."),
         );
 
-        assert.equal(yield* fs.readFileString(unitPath), render("1.1.0"));
+        assert.equal(
+          yield* fs.readFileString(unitPath),
+          render("1.1.0").replace("/versions/1.1.0/t3", "/launcher/t3"),
+        );
         assert.equal(yield* fs.readFileString(path.join(root, "reloads")), "reload\n");
       }),
   );
@@ -620,7 +623,10 @@ process.exit(0);
           }),
         );
         const unit = yield* fakeServiceUnit(fs, path, root, "1.0.0");
-        const expected = renderBootServiceUnit(unitPlan(root, "1.1.0"));
+        const expected = renderBootServiceUnit({
+          ...unitPlan(root, "1.1.0"),
+          program: [`${root}/runtime/launcher/t3`, "__service-launcher"],
+        });
         const createLauncher = Effect.gen(function* () {
           return new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)), {
             serviceUnit: unit,
@@ -966,7 +972,17 @@ if (context.update?.status === "pending") {
     ({ render, legacyInstall }) =>
       Effect.gen(function* () {
         const { fs, root, unit } = yield* commitUpdate(render, false, legacyInstall);
-        const expected = render(unitPlan(root, "1.1.0"));
+        const updated = unitPlan(root, "1.1.0");
+        const expected = render(
+          legacyInstall
+            ? { ...updated, program: [`${root}/runtime/launcher/t3`, "__service-launcher"] }
+            : updated,
+        );
+        if (legacyInstall)
+          assert.equal(
+            yield* fs.readFileString(`${root}/runtime/launcher/.install-complete`),
+            "1.1.0\n",
+          );
         assert.equal(yield* fs.readFileString(unit.path), expected);
         assert.equal(unit.loadedContents, expected);
         assert.equal(unit.reloads, 1);
@@ -1028,7 +1044,10 @@ if (context.update?.status === "pending") {
         const { fs, root, unit, recover } = yield* commitUpdate(renderBootServiceUnit, true);
         assert.equal(unit.reloads, 0);
         const original = renderBootServiceUnit(unitPlan(root, "1.0.0"));
-        const expected = renderBootServiceUnit(unitPlan(root, "1.1.0"));
+        const expected = renderBootServiceUnit({
+          ...unitPlan(root, "1.1.0"),
+          program: [`${root}/runtime/launcher/t3`, "__service-launcher"],
+        });
         assert.equal(unit.loadedContents, original);
         yield* fs.writeFileString(unit.path, original);
         unit.failReload = true;
@@ -1210,7 +1229,10 @@ if (context.update?.status === "pending") {
       assert.equal(state.update?.status, "rolled-back");
       assert.equal(
         yield* fs.readFileString(unit.path),
-        renderBootServiceUnit(unitPlan(root, "1.0.0")),
+        renderBootServiceUnit({
+          ...unitPlan(root, "1.0.0"),
+          program: [`${root}/runtime/launcher/t3`, "__service-launcher"],
+        }),
       );
       assert.equal(unit.reloads, 1);
       assert.equal(

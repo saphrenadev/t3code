@@ -129,13 +129,23 @@ export interface ServiceState {
 export interface ServiceLauncherContext {
   readonly protocol: SupportedLauncherProtocol;
   readonly childVersion: string;
+  /** The version loaded by the launcher may differ from the file at the same path. */
+  readonly launcherVersion?: string;
   readonly update?: ServiceUpdateRecord;
   /** The launcher restarts its trial deadline on `migrating`. Absent means unknown: the first
       nightlies that do so, from 0.1.18-nightly.20261219.6465 on, do not say it. */
   readonly waitsForMigrations?: boolean;
+  /** This start is a trial of a rebuild of the same version, which `update` cannot describe. */
+  readonly hotfixId?: string;
 }
 
 export type ServiceLauncherChildMessage =
+  | {
+      readonly type: "request-hotfix-update";
+      readonly targetVersion: string;
+      readonly from: string;
+      readonly to: string;
+    }
   | {
       readonly type: "request-update";
       readonly targetVersion: string;
@@ -343,7 +353,10 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
     !isRecord(parsed) ||
     !isSupportedLauncherProtocol(parsed.protocol) ||
     typeof parsed.childVersion !== "string" ||
-    !isExactServiceVersion(parsed.childVersion)
+    !isExactServiceVersion(parsed.childVersion) ||
+    (parsed.launcherVersion !== undefined &&
+      (typeof parsed.launcherVersion !== "string" ||
+        !isExactServiceVersion(parsed.launcherVersion)))
   ) {
     return undefined;
   }
@@ -361,8 +374,10 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
   return {
     protocol: parsed.protocol,
     childVersion: parsed.childVersion,
+    ...(parsed.launcherVersion === undefined ? {} : { launcherVersion: parsed.launcherVersion }),
     ...(update === undefined ? {} : { update }),
     ...(parsed.waitsForMigrations === true ? { waitsForMigrations: true } : {}),
+    ...(typeof parsed.hotfixId === "string" ? { hotfixId: parsed.hotfixId } : {}),
   };
 }
 
@@ -370,6 +385,17 @@ export function decodeServiceLauncherChildMessage(
   value: unknown,
 ): ServiceLauncherChildMessage | undefined {
   if (!isRecord(value)) return undefined;
+  if (
+    value.type === "request-hotfix-update" &&
+    typeof value.targetVersion === "string" &&
+    isExactServiceVersion(value.targetVersion) &&
+    typeof value.from === "string" &&
+    /^[0-9a-f]{64}$/.test(value.from) &&
+    typeof value.to === "string" &&
+    /^[0-9a-f]{64}$/.test(value.to) &&
+    value.to !== value.from
+  )
+    return { type: value.type, targetVersion: value.targetVersion, from: value.from, to: value.to };
   if (
     value.type === "request-update" &&
     typeof value.targetVersion === "string" &&

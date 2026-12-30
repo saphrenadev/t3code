@@ -1,3 +1,4 @@
+import { cachedRelease, cachedReleaseKeys } from "../../testkit/releaseSigning.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { ManagedUpdatesPolicy } from "@t3tools/contracts/managedPolicy";
@@ -17,6 +18,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as BootService from "../cloud/bootService.ts";
+import { encodeForkIdentity, FORK_IDENTITY_FILE } from "../cloud/forkIdentity.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
 import {
   pinnedRuntimePaths,
@@ -103,7 +105,7 @@ it.effect("authenticates each release page until the requested channel is found"
     const httpClient = HttpClient.make((request) => {
       const url = new URL(request.url);
       assert.equal(url.origin, "https://api.github.com");
-      assert.equal(url.pathname, "/repos/pingdotgg/t3code/releases");
+      assert.equal(url.pathname, "/repos/shardmods/t3code/releases");
       assert.equal(request.headers.accept, "application/vnd.github+json");
       assert.equal(request.headers.authorization, "Bearer gh-token");
       const page = url.searchParams.get("page") ?? "";
@@ -606,177 +608,181 @@ it.layer(NodeServices.layer)("t3 update launcher", (it) => {
   );
 });
 
-it.layer(NodeServices.layer)("t3 update checks the database before switching", (it) => {
-  const preflightOutput = (stdout: string, code = 0) => ({
-    stdout,
-    stderr: code === 0 ? "" : "Unknown command: __service-preflight",
-    code: ChildProcessSpawner.ExitCode(code),
-    timedOut: false,
-    stdoutTruncated: false,
-    stderrTruncated: false,
-    stdoutInvalidUtf8: false,
-    stderrInvalidUtf8: false,
-  });
-  const blockedReason = "This database has migrations that t3@0.1.8 does not know: 79_example.";
+it.layer(Layer.merge(NodeServices.layer, cachedReleaseKeys))(
+  "t3 update checks the database before switching",
+  (it) => {
+    const preflightOutput = (stdout: string, code = 0) => ({
+      stdout,
+      stderr: code === 0 ? "" : "Unknown command: __service-preflight",
+      code: ChildProcessSpawner.ExitCode(code),
+      timedOut: false,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutInvalidUtf8: false,
+      stderrInvalidUtf8: false,
+    });
+    const blockedReason = "This database has migrations that t3@0.1.8 does not know: 79_example.";
 
-  it.effect.each([
-    {
-      name: "installs an older target that accepts this database",
-      targetVersion: "0.1.8",
-      launcherProtocol: 3,
-      preflight: preflightOutput(
-        JSON.stringify({ status: "ready", version: "0.1.8", launcherProtocol: 3 }),
+    it.effect.each([
+      {
+        name: "installs an older target that accepts this database",
+        targetVersion: "0.1.8",
+        launcherProtocol: 3,
+        preflight: preflightOutput(
+          JSON.stringify({ status: "ready", version: "0.1.8", launcherProtocol: 3 }),
+        ),
+        failure: undefined,
+      },
+      {
+        name: "refuses an older target the database is too new for",
+        targetVersion: "0.1.8",
+        launcherProtocol: 3,
+        preflight: preflightOutput(
+          JSON.stringify({ status: "blocked", version: "0.1.8", reason: blockedReason }),
+        ),
+        failure: blockedReason,
+      },
+      {
+        name: "refuses an older target too old to check the database",
+        targetVersion: "0.1.8",
+        launcherProtocol: 3,
+        preflight: preflightOutput("", 1),
+        failure:
+          "t3@0.1.8 could not confirm it supports this database (its check exited with code 1), so t3 did not switch to it.",
+      },
+      {
+        // Newer builds keep accepting the current launcher protocol, which may drop 3.
+        name: "checks a newer target with the current launcher protocol",
+        targetVersion: "99.0.0",
+        launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+        preflight: preflightOutput(
+          JSON.stringify({
+            status: "ready",
+            version: "99.0.0",
+            launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+          }),
+        ),
+        failure: undefined,
+      },
+    ])("$name", ({ targetVersion, launcherProtocol, preflight, failure }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
+        const databasePath = path.join(baseDir, "userdata", "statev2.sqlite");
+        const runtime = pinnedRuntimePaths(path, baseDir, targetVersion, "linux");
+        yield* fs.makeDirectory(runtime.versionDir, { recursive: true });
+        yield* fs.writeFileString(runtime.entryPath, "");
+        yield* fs.writeFileString(runtime.sentinelPath, `${targetVersion}\n`);
+        yield* fs.writeFileString(
+          path.join(runtime.versionDir, FORK_IDENTITY_FILE),
+          encodeForkIdentity(targetVersion, "0".repeat(64)),
+        );
+        const service = emptyBootServiceLayer({ baseDir, logsDir: baseDir });
+        const preflightArgs: Array<ReadonlyArray<string>> = [];
+        const runner = ProcessRunner.ProcessRunner.of({
+          run: (input) => {
+            if (input.args?.includes("__service-preflight") === true) {
+              preflightArgs.push(input.args);
+              return Effect.succeed(preflight);
+            }
+            // A target's --version always answers, whatever its database support.
+            return input.args?.includes("--version") === true
+              ? Effect.succeed(preflightOutput(`t3 v${targetVersion}\n`))
+              : unrelatedLsof.run(input);
+          },
+        });
+
+        const exit = yield* runUpdate({
+          baseDir,
+          logsDir: baseDir,
+          databasePath,
+          serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
+          channel: undefined,
+          requestedVersion: targetVersion,
+          allowDowngrade: true,
+          assumeYes: true,
+        }).pipe(
+          Effect.exit,
+          Effect.provide(
+            Layer.mergeAll(
+              service,
+              Layer.succeed(ProcessRunner.ProcessRunner, runner),
+              ManagedPolicy.layerTest(),
+              Layer.succeed(HttpClient.HttpClient, cachedRelease(targetVersion)),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+
+        const error = Option.getOrUndefined(Exit.findErrorOption(exit));
+        assert.equal(error?.message, failure);
+        assert.equal(Exit.isSuccess(exit), failure === undefined);
+        assert.deepEqual(preflightArgs, [
+          [
+            "__service-preflight",
+            "--database-path",
+            databasePath,
+            "--launcher-protocol",
+            String(launcherProtocol),
+          ],
+        ]);
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Environment, { PATH: "" }),
       ),
-      failure: undefined,
-    },
-    {
-      name: "refuses an older target the database is too new for",
-      targetVersion: "0.1.8",
-      launcherProtocol: 3,
-      preflight: preflightOutput(
-        JSON.stringify({ status: "blocked", version: "0.1.8", reason: blockedReason }),
-      ),
-      failure: blockedReason,
-    },
-    {
-      name: "refuses an older target too old to check the database",
-      targetVersion: "0.1.8",
-      launcherProtocol: 3,
-      preflight: preflightOutput("", 1),
-      failure:
-        "t3@0.1.8 could not confirm it supports this database (its check exited with code 1), so t3 did not switch to it.",
-    },
-    {
-      // Newer builds keep accepting the current launcher protocol, which may drop 3.
-      name: "checks a newer target with the current launcher protocol",
-      targetVersion: "99.0.0",
-      launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
-      preflight: preflightOutput(
-        JSON.stringify({
-          status: "ready",
-          version: "99.0.0",
-          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+    );
+
+    it.effect("does not blame GH_TOKEN when a custom release base URL answers 401", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-mirror-401-" });
+        const service = emptyBootServiceLayer({ baseDir, logsDir: baseDir });
+
+        const error = yield* runUpdate({
+          baseDir,
+          logsDir: baseDir,
+          databasePath: path.join(baseDir, "userdata", "statev2.sqlite"),
+          serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
+          channel: undefined,
+          requestedVersion: "99.0.0",
+          allowDowngrade: false,
+          assumeYes: true,
+        }).pipe(
+          Effect.flip,
+          Effect.provide(
+            Layer.mergeAll(
+              service,
+              Layer.succeed(ProcessRunner.ProcessRunner, unrelatedLsof),
+              ManagedPolicy.layerTest(),
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make((request) => {
+                  assert.isUndefined(request.headers.authorization);
+                  return Effect.succeed(
+                    HttpClientResponse.fromWeb(
+                      request,
+                      new Response("Unauthorized", { status: 401 }),
+                    ),
+                  );
+                }),
+              ),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+
+        assert.notInclude(error.message, "GitHub rejected");
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Architecture, "x64"),
+        Effect.provideService(HostProcess.Environment, {
+          PATH: "",
+          GH_TOKEN: "gh-secret",
+          T3CODE_RELEASE_BASE_URL: "https://mirror.example.com/t3code",
         }),
       ),
-      failure: undefined,
-    },
-  ])("$name", ({ targetVersion, launcherProtocol, preflight, failure }) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
-      const databasePath = path.join(baseDir, "userdata", "statev2.sqlite");
-      const runtime = pinnedRuntimePaths(path, baseDir, targetVersion, "linux");
-      yield* fs.makeDirectory(runtime.versionDir, { recursive: true });
-      yield* fs.writeFileString(runtime.entryPath, "");
-      yield* fs.writeFileString(runtime.sentinelPath, `${targetVersion}\n`);
-      const service = emptyBootServiceLayer({ baseDir, logsDir: baseDir });
-      const preflightArgs: Array<ReadonlyArray<string>> = [];
-      const runner = ProcessRunner.ProcessRunner.of({
-        run: (input) => {
-          if (input.args?.includes("__service-preflight") === true) {
-            preflightArgs.push(input.args);
-            return Effect.succeed(preflight);
-          }
-          // A target's --version always answers, whatever its database support.
-          return input.args?.includes("--version") === true
-            ? Effect.succeed(preflightOutput(`t3 v${targetVersion}\n`))
-            : unrelatedLsof.run(input);
-        },
-      });
-
-      const exit = yield* runUpdate({
-        baseDir,
-        logsDir: baseDir,
-        databasePath,
-        serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
-        channel: undefined,
-        requestedVersion: targetVersion,
-        allowDowngrade: true,
-        assumeYes: true,
-      }).pipe(
-        Effect.exit,
-        Effect.provide(
-          Layer.mergeAll(
-            service,
-            Layer.succeed(ProcessRunner.ProcessRunner, runner),
-            ManagedPolicy.layerTest(),
-            Layer.succeed(
-              HttpClient.HttpClient,
-              HttpClient.make(() => Effect.die("unexpected release lookup")),
-            ),
-            Layer.fresh(TestConsole.layer),
-          ),
-        ),
-      );
-
-      const error = Option.getOrUndefined(Exit.findErrorOption(exit));
-      assert.equal(error?.message, failure);
-      assert.equal(Exit.isSuccess(exit), failure === undefined);
-      assert.deepEqual(preflightArgs, [
-        [
-          "__service-preflight",
-          "--database-path",
-          databasePath,
-          "--launcher-protocol",
-          String(launcherProtocol),
-        ],
-      ]);
-    }).pipe(
-      Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.Environment, { PATH: "" }),
-    ),
-  );
-
-  it.effect("does not blame GH_TOKEN when a custom release base URL answers 401", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-mirror-401-" });
-      const service = emptyBootServiceLayer({ baseDir, logsDir: baseDir });
-
-      const error = yield* runUpdate({
-        baseDir,
-        logsDir: baseDir,
-        databasePath: path.join(baseDir, "userdata", "statev2.sqlite"),
-        serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
-        channel: undefined,
-        requestedVersion: "99.0.0",
-        allowDowngrade: false,
-        assumeYes: true,
-      }).pipe(
-        Effect.flip,
-        Effect.provide(
-          Layer.mergeAll(
-            service,
-            Layer.succeed(ProcessRunner.ProcessRunner, unrelatedLsof),
-            ManagedPolicy.layerTest(),
-            Layer.succeed(
-              HttpClient.HttpClient,
-              HttpClient.make((request) => {
-                assert.isUndefined(request.headers.authorization);
-                return Effect.succeed(
-                  HttpClientResponse.fromWeb(
-                    request,
-                    new Response("Unauthorized", { status: 401 }),
-                  ),
-                );
-              }),
-            ),
-            Layer.fresh(TestConsole.layer),
-          ),
-        ),
-      );
-
-      assert.notInclude(error.message, "GitHub rejected");
-    }).pipe(
-      Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.Architecture, "x64"),
-      Effect.provideService(HostProcess.Environment, {
-        PATH: "",
-        GH_TOKEN: "gh-secret",
-        T3CODE_RELEASE_BASE_URL: "https://mirror.example.com/t3code",
-      }),
-    ),
-  );
-});
+    );
+  },
+);

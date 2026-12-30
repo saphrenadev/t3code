@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
+import { hotfixIsUnfinished, readHotfixState } from "./serviceHotfix.ts";
 import * as ServerConfig from "../config.ts";
 import {
   SERVICE_STATE_FILE,
@@ -23,7 +24,10 @@ export const pendingServiceUpdateExists = Effect.gen(function* () {
   const stateText = yield* fs
     .readFileString(path.join(runtimeDir, SERVICE_STATE_FILE))
     .pipe(Effect.option);
-  return Option.isSome(stateText) && serviceStateHasPendingUpdate(stateText.value);
+  return (
+    (Option.isSome(stateText) && serviceStateHasPendingUpdate(stateText.value)) ||
+    hotfixIsUnfinished(yield* Effect.promise(() => readHotfixState(config.baseDir)))
+  );
 });
 
 export const pendingUpdateHandoffExists = Effect.gen(function* () {

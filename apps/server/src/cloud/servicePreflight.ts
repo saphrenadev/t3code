@@ -1,4 +1,5 @@
 import { updatingTroubleshootingUrl } from "@t3tools/contracts/server";
+import { CLI_INSTALL_SCRIPT_URL } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import * as Duration from "effect/Duration";
@@ -26,6 +27,7 @@ import {
 import {
   compareExactServiceVersions,
   decodeServiceUnit,
+  decodeServiceLauncherContext,
   isExactServiceVersion,
   isSupportedLauncherProtocol,
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -50,6 +52,9 @@ const rollsBackSafely = (version: string) =>
     version.replace("-preview.", "-nightly."),
     FIRST_LAUNCHER_WITH_SAFE_ROLLBACK,
   ) >= 0;
+const decodeLauncherMarker = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ pid: Schema.Number, version: Schema.String })),
+);
 const decodePreflightJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 export type ServicePreflightResult =
@@ -113,7 +118,7 @@ export function runServicePreflight(input: {
       // reinstall itself and report success, so name the exact install and the path check.
       reason: [
         `The installed service launcher speaks protocol ${launcherProtocol}, but t3@${version} requires protocol ${SERVICE_LAUNCHER_PROTOCOL}.`,
-        `On the server machine, install this exact CLI: \`curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION=${version} sh\`.`,
+        `On the server machine, install this exact CLI: \`curl -fsSL ${CLI_INSTALL_SCRIPT_URL} | T3CODE_VERSION=${version} sh\`.`,
         `Check that \`t3 --version\` prints ${version} and that \`which -a t3\` lists no older t3 (such as an npm or nvm install) first, then run \`~/.local/bin/t3 service install\` (the installer's default path).`,
         "Updating the desktop app does not update this CLI, and `t3 service update` only repairs the service with whichever CLI runs it.",
       ].join(" "),
@@ -238,7 +243,10 @@ export const runningLauncherVersion = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const fs = yield* FileSystem.FileSystem;
   const versionOf = (program: string | undefined) =>
-    program?.match(/[\\/]versions[\\/]([^\\/]+)[\\/]t3(?:\.exe)?(?: \(deleted\))?$/i)?.[1] ?? null;
+    program
+      ?.match(/[\\/]versions[\\/]([^\\/]+)[\\/]t3(?:\.exe)?(?: \(deleted\))?$/i)?.[1]
+      // A launcher that applied a hotfix still runs the build it moved out of the way.
+      ?.replace(/^\.hotfix-swap-(.+)-[0-9a-f]{12}$/, "$1") ?? null;
   const parentPid = process.ppid;
   if (platform === "linux") {
     // Linux servers can spawn preflight through their long-lived process launcher.
@@ -246,7 +254,28 @@ export const runningLauncherVersion = Effect.gen(function* () {
     for (let fromServer = false; ; fromServer = true) {
       const command = (yield* fs.readFileString(`/proc/${pid}/cmdline`)).split("\0")[1];
       if (command === "__service-launcher") {
-        return versionOf(yield* fs.readLink(`/proc/${pid}/exe`));
+        const program = yield* fs.readLink(`/proc/${pid}/exe`);
+        if (!/\/runtime\/launcher\/t3(?: \(deleted\))?$/.test(program)) return versionOf(program);
+        const context = decodeServiceLauncherContext(env[SERVICE_LAUNCHER_CONTEXT_ENV] ?? "");
+        const marker = program.replace(/t3(?: \(deleted\))?$/, ".running-version");
+        const running = yield* fs.readFileString(marker).pipe(Effect.orElseSucceed(() => ""));
+        if (running) {
+          const parsed = yield* decodeLauncherMarker(running).pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (parsed?.pid === Number(pid) && isExactServiceVersion(parsed.version))
+            return parsed.version;
+        }
+        if (context?.launcherVersion !== undefined) return context.launcherVersion;
+        if (program.endsWith(" (deleted)")) return null;
+        const runner = yield* ProcessRunner.make();
+        const probe = yield* runner.run({
+          command: `/proc/${pid}/exe`,
+          args: ["--version"],
+          env: { FORCE_COLOR: "0" },
+          timeout: Duration.seconds(5),
+        });
+        return probe.code === 0 ? probe.stdout.trim().replace(/^t3 v/, "") : null;
       }
       if (command !== "__process-launcher" && command !== "serve") {
         return fromServer ? null : undefined;
@@ -298,6 +327,8 @@ export const runningLauncherVersion = Effect.gen(function* () {
     .find(({ name }) => name && /\/runtime\/(?:versions\/[^/]+|launcher)\/t3$/.test(name));
   const program = image?.name ?? launchedAs;
   if (!program.endsWith("/runtime/launcher/t3")) return versionOf(program);
+  const context = decodeServiceLauncherContext(env[SERVICE_LAUNCHER_CONTEXT_ENV] ?? "");
+  if (context?.launcherVersion !== undefined) return context.launcherVersion;
 
   const probe = yield* runner.run({
     command: program,

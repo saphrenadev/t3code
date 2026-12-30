@@ -25,7 +25,6 @@ import {
   cliReleaseAssetUrl,
   cliReleaseChannelOf,
   cliReleaseIndexPageUrl,
-  type CliArchivePlatformKey,
   parseChecksums,
 } from "@t3tools/shared/cliRelease";
 
@@ -34,6 +33,19 @@ import * as HttpObservability from "@t3tools/shared/httpObservability";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+import { encodeForkIdentity, FORK_IDENTITY_FILE, parseForkIdentity } from "./forkIdentity.ts";
+import { RELEASE_SIGNATURE_FILE, verifyReleaseSignature } from "./releaseSignature.ts";
+import {
+  HOTFIX_RUNTIME_PREFIX,
+  assertSelectionIdle,
+  publishVerifiedRuntime,
+  selectionPath,
+  hotfixIsUnfinished,
+  hotfixRuntimeName,
+  readHotfixState,
+  type HotfixRuntime,
+} from "./serviceHotfix.ts";
+import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 import {
   compareExactServiceVersions,
   isExactServiceVersion,
@@ -142,8 +154,6 @@ interface PinnedRuntimeInstallInput {
   readonly httpClient: HttpClient.HttpClient;
   readonly releaseBaseUrl?: string | undefined;
   readonly githubToken?: string | undefined;
-  /** Reuse a cached runtime only while the release source still lists it, as a policy mirror does. */
-  readonly requirePublishedRelease?: boolean;
   readonly onProgress?: (progress: PinnedRuntimeProgress) => void;
 }
 
@@ -448,15 +458,8 @@ const fetchNamedReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_named_relea
 
 const downloadArchive = Effect.fn("cloud.pinned_runtime.download_archive")(function* (
   input: PinnedRuntimeInstallInput,
+  { fileName, expected, releaseAssets }: PublishedArchive,
 ) {
-  const platformKey = cliArchivePlatformKey(input.platform, input.arch);
-  if (platformKey === undefined) {
-    return yield* new PinnedRuntimeInstallError({
-      step: `selecting a t3 release archive for ${input.platform}-${input.arch}`,
-    });
-  }
-  input.onProgress?.({ stage: "download", received: 0, total: undefined });
-  const { fileName, expected, releaseAssets } = yield* publishedArchive(input, platformKey);
   const archive = yield* fetchNamedReleaseAsset(
     input,
     fileName,
@@ -518,11 +521,18 @@ const installFromArchive = Effect.fn("cloud.pinned_runtime.install_archive")(fun
   yield* fs.remove(archivePath, { force: true }).pipe(Effect.ignore);
 });
 
-/** The release's archive for this machine and its checksum; fails when the release lists none. */
+type PublishedArchive = Effect.Success<ReturnType<typeof publishedArchive>>;
+
+/** The release's archive for this machine and its signed checksum; fails when the release lists none. */
 const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(function* (
   input: PinnedRuntimeInstallInput,
-  platformKey: CliArchivePlatformKey,
 ) {
+  const platformKey = cliArchivePlatformKey(input.platform, input.arch);
+  if (platformKey === undefined) {
+    return yield* new PinnedRuntimeInstallError({
+      step: `selecting a t3 release archive for ${input.platform}-${input.arch}`,
+    });
+  }
   const fileName = cliArchiveFileName(input.version, platformKey);
   const canUseGithubApi = input.releaseBaseUrl === undefined && input.githubToken !== undefined;
   let releaseAssets: ReadonlyMap<string, string> | undefined;
@@ -556,6 +566,19 @@ const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(fun
             () => fetchChecksumsFromApi,
           ),
         );
+  const signature = yield* fetchNamedReleaseAsset(
+    input,
+    RELEASE_SIGNATURE_FILE,
+    "downloading the t3 release signature",
+    false,
+    releaseAssets,
+  );
+  yield* verifyReleaseSignature(checksumsBytes, new TextDecoder().decode(signature)).pipe(
+    Effect.mapError(
+      (cause) =>
+        new PinnedRuntimeInstallError({ step: "verifying the t3 release signature", cause }),
+    ),
+  );
   const checksums = parseChecksums(new TextDecoder().decode(checksumsBytes));
   const expected = checksums.get(fileName);
   if (expected === undefined) {
@@ -581,27 +604,16 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
 ) {
   const { fs } = input;
   const paths = pinnedRuntimePaths(input.path, input.baseDir, input.version, input.platform);
-  const [versionDirExists, entryExists, sentinel] = yield* Effect.all([
-    fs.exists(paths.versionDir),
-    fs.exists(paths.entryPath),
-    fs.readFileString(paths.sentinelPath).pipe(Effect.option),
-  ]).pipe(
-    Effect.mapError(
-      (cause) => new PinnedRuntimeInstallError({ step: "checking the pinned runtime", cause }),
-    ),
-  );
-  const alreadyPinned =
-    entryExists && Option.isSome(sentinel) && sentinel.value.trim() === input.version;
-  if (alreadyPinned) {
-    if (input.requirePublishedRelease === true) {
-      const platformKey = cliArchivePlatformKey(input.platform, input.arch);
-      if (platformKey === undefined) {
-        return yield* new PinnedRuntimeInstallError({
-          step: `selecting a t3 release archive for ${input.platform}-${input.arch}`,
-        });
-      }
-      yield* publishedArchive(input, platformKey);
-    }
+  const release = yield* publishedArchive(input);
+  const current = yield* installedIdentity(input, paths);
+  const entryExists = yield* fs
+    .exists(paths.entryPath)
+    .pipe(
+      Effect.mapError(
+        (cause) => new PinnedRuntimeInstallError({ step: "checking the pinned runtime", cause }),
+      ),
+    );
+  if (entryExists && current?.peerSupport === true && current.archiveSha256 === release.expected) {
     input.onProgress?.({ stage: "cached" });
     yield* input.validate(paths);
     // A cached runtime can be older than the prune grace period. Renew it under the install
@@ -616,20 +628,7 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
       );
     return paths;
   }
-  if (versionDirExists) {
-    yield* fs.remove(paths.versionDir, { recursive: true, force: true }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new PinnedRuntimeInstallError({
-            step: "removing an incomplete pinned runtime",
-            cause,
-          }),
-      ),
-    );
-  }
-
-  const versionsDir = input.path.dirname(paths.versionDir);
-  yield* fs.makeDirectory(versionsDir, { recursive: true }).pipe(
+  yield* fs.makeDirectory(input.path.dirname(paths.versionDir), { recursive: true }).pipe(
     Effect.mapError(
       (cause) =>
         new PinnedRuntimeInstallError({
@@ -638,9 +637,47 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
         }),
     ),
   );
+
+  input.onProgress?.({ stage: "download", received: 0, total: undefined });
+  return yield* unpackRelease(input, release, (stagingDir) =>
+    Effect.gen(function* () {
+      const published = yield* Effect.tryPromise({
+        try: () => publishVerifiedRuntime(stagingDir, paths.versionDir),
+        catch: (cause) =>
+          new PinnedRuntimeInstallError({ step: "publishing the pinned runtime", cause }),
+      });
+      if (!published) yield* input.validate(paths);
+      return paths;
+    }),
+  );
+});
+
+/** This fork's identity of the runtime at `paths`; undefined for a stock or incomplete one. */
+const installedIdentity = Effect.fn("cloud.pinned_runtime.installed_identity")(function* (
+  input: Pick<PinnedRuntimeInstallInput, "fs" | "path" | "version">,
+  paths: PinnedRuntimePaths,
+) {
+  const [sentinel, identity] = yield* Effect.all([
+    input.fs.readFileString(paths.sentinelPath).pipe(Effect.orElseSucceed(() => "")),
+    input.fs
+      .readFileString(input.path.join(paths.versionDir, FORK_IDENTITY_FILE))
+      .pipe(Effect.orElseSucceed(() => "")),
+  ]);
+  return sentinel.trim() === input.version ? parseForkIdentity(identity, input.version) : undefined;
+});
+
+/** Downloads, verifies and validates `release` in a staging directory, which `publish` may move. */
+const unpackRelease = Effect.fn("cloud.pinned_runtime.unpack_release")(function* <A, E>(
+  input: PinnedRuntimeInstallInput,
+  release: PublishedArchive,
+  publish: (stagingDir: string) => Effect.Effect<A, E>,
+) {
+  const { fs } = input;
+  const paths = pinnedRuntimePaths(input.path, input.baseDir, input.version, input.platform);
+  const versionsDir = input.path.dirname(paths.versionDir);
   // Downloads are buffered in memory and can take hours; staging only once they finish keeps a
   // staging directory's age a sign of abandonment for prunes in other processes.
-  const archive = yield* downloadArchive(input);
+  const archive = yield* downloadArchive(input, release);
   const stagingDir = yield* fs
     .makeTempDirectory({
       directory: versionsDir,
@@ -667,44 +704,18 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
     input.onProgress?.({ stage: "validate" });
     yield* input.validate(stagingPaths);
     yield* fs
-      .writeFileString(stagingPaths.sentinelPath, `${input.version}\n`)
+      .writeFileString(
+        input.path.join(stagingDir, FORK_IDENTITY_FILE),
+        encodeForkIdentity(input.version, release.expected),
+      )
       .pipe(
+        Effect.andThen(fs.writeFileString(stagingPaths.sentinelPath, `${input.version}\n`)),
         Effect.mapError(
           (cause) =>
             new PinnedRuntimeInstallError({ step: "recording the completed install", cause }),
         ),
       );
-    const published = yield* fs.rename(stagingDir, paths.versionDir).pipe(
-      Effect.as(true),
-      Effect.catch((cause) =>
-        Effect.all([
-          fs.exists(paths.entryPath),
-          fs.readFileString(paths.sentinelPath).pipe(Effect.option),
-        ]).pipe(
-          Effect.mapError(
-            (checkCause) =>
-              new PinnedRuntimeInstallError({
-                step: "checking a concurrently published pinned runtime",
-                cause: checkCause,
-              }),
-          ),
-          Effect.flatMap(([publishedEntryExists, publishedSentinel]) =>
-            publishedEntryExists &&
-            Option.isSome(publishedSentinel) &&
-            publishedSentinel.value.trim() === input.version
-              ? Effect.succeed(false)
-              : Effect.fail(
-                  new PinnedRuntimeInstallError({
-                    step: "publishing the pinned runtime",
-                    cause,
-                  }),
-                ),
-          ),
-        ),
-      ),
-    );
-    if (!published) yield* input.validate(paths);
-    return paths;
+    return yield* publish(stagingDir);
   }).pipe(
     Effect.ensuring(fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)),
   );
@@ -712,6 +723,94 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
 
 export const ensurePinnedRuntimeInstalled = (input: PinnedRuntimeInstallInput) =>
   pinnedRuntimeInstallLock.withPermit(installPinnedRuntime(input));
+
+/**
+ * Prepares a newer build of the version that is already installed, beside it. A release can be
+ * rebuilt under the same version, since the version always names its upstream nightly. Undefined
+ * when the installed build is the published one.
+ */
+export const stageHotfixRuntime = (input: PinnedRuntimeInstallInput) =>
+  pinnedRuntimeInstallLock.withPermit(installHotfixRuntime(input));
+
+const installHotfixRuntime = Effect.fn("cloud.pinned_runtime.stage_hotfix")(function* (
+  input: PinnedRuntimeInstallInput,
+): Effect.fn.Return<
+  HotfixRuntime | undefined,
+  PinnedRuntimeInstallError | PinnedRuntimePreflightBlockedError
+> {
+  const { fs, path } = input;
+  const paths = pinnedRuntimePaths(path, input.baseDir, input.version, input.platform);
+  const installed = yield* installedIdentity(input, paths);
+  if (installed?.peerSupport !== true) return undefined;
+  const release = yield* publishedArchive(input);
+  if (release.expected === installed.archiveSha256) return undefined;
+  const directory = hotfixRuntimeName(input.version, release.expected);
+  const hotfix = {
+    version: input.version,
+    from: installed.archiveSha256,
+    to: release.expected,
+    directory,
+  };
+  const target = path.join(path.dirname(paths.versionDir), directory);
+  const waiting = {
+    versionDir: target,
+    entryPath: path.join(target, path.basename(paths.entryPath)),
+    sentinelPath: path.join(target, ".install-complete"),
+  };
+  const reservationError = (cause: unknown) =>
+    new PinnedRuntimeInstallError({
+      step:
+        cause instanceof Error && cause.message.includes("already trying")
+          ? "checking the service, which is still trying out the last build"
+          : "reserving the service rebuild",
+      cause,
+    });
+  const reserve = (stagingDir?: string) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () => acquireServiceSelectionLock(selectionPath(input.baseDir)),
+            catch: reservationError,
+          }),
+          (release) => Effect.sync(release),
+        );
+        yield* Effect.tryPromise({
+          try: () => assertSelectionIdle(input.baseDir),
+          catch: reservationError,
+        });
+        if ((yield* installedIdentity(input, paths))?.archiveSha256 !== installed.archiveSha256) {
+          return yield* new PinnedRuntimeInstallError({
+            step: "checking the installed build changed during the download",
+          });
+        }
+        const staged = yield* installedIdentity(input, waiting);
+        if (
+          staged?.peerSupport === true &&
+          staged.archiveSha256 === release.expected &&
+          (yield* fs.exists(waiting.entryPath))
+        )
+          return true;
+        if (stagingDir === undefined) return false;
+        yield* fs.remove(target, { recursive: true, force: true });
+        yield* fs.rename(stagingDir, target);
+        return true;
+      }),
+    ).pipe(
+      Effect.mapError((cause) =>
+        isPinnedRuntimeInstallError(cause) ? cause : reservationError(cause),
+      ),
+    );
+  if (yield* reserve()) {
+    yield* input.validate(waiting);
+    input.onProgress?.({ stage: "cached" });
+    return hotfix;
+  }
+  input.onProgress?.({ stage: "download", received: 0, total: undefined });
+  return yield* unpackRelease(input, release, (stagingDir) =>
+    reserve(stagingDir).pipe(Effect.as(hotfix)),
+  );
+});
 
 const PINNED_RUNTIME_STAGING_PREFIX = ".staging-";
 const PINNED_RUNTIME_PRUNED_PREFIX = ".pruned-";
@@ -1103,13 +1202,18 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
       .map((entry) => path.join(versionsDir, entry)),
   );
 
+  const hotfix = yield* Effect.promise(() => readHotfixState(input.baseDir));
+  const protectedPartner = hotfixIsUnfinished(hotfix) ? hotfix.directory : undefined;
   const settledBefore =
     (yield* Clock.currentTimeMillis) - Duration.toMillis(PINNED_RUNTIME_PRUNE_GRACE);
   const completed: Array<string> = [];
   // A staged update has no launcher record until the user requests installation.
   let newest = input.preserveUpdateFor;
   for (const version of entries) {
-    if (version.startsWith(PINNED_RUNTIME_STAGING_PREFIX)) {
+    if (
+      version.startsWith(PINNED_RUNTIME_STAGING_PREFIX) ||
+      (version.startsWith(HOTFIX_RUNTIME_PREFIX) && version !== protectedPartner)
+    ) {
       // A crashed or interrupted install leaves its staging directory behind.
       const stagingDir = path.join(versionsDir, version);
       const modifiedAt = yield* fs.stat(stagingDir).pipe(
