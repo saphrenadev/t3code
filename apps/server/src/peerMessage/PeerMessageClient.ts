@@ -5,6 +5,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import {
   PEER_MESSAGE_LINK_ROUTE,
+  PEER_MESSAGE_REVOKED_GRANT_HEADER,
   PEER_MESSAGE_PAIR_ROUTE,
   PEER_MESSAGE_SEND_ROUTE,
   PEER_MESSAGE_THREADS_ROUTE,
@@ -33,7 +34,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
-import { currentGrant, unexpired } from "./peerGrants.ts";
+import { currentGrant, unexpired, withdrawGrants } from "./peerGrants.ts";
 import * as PeerMessageStore from "./PeerMessageStore.ts";
 
 const REQUEST_TIMEOUT = Duration.seconds(15);
@@ -88,7 +89,7 @@ export class PeerMessageClient extends Context.Service<
       peerId: PeerId,
       request: PeerMessageSendRequest,
     ) => Effect.Effect<PeerMessageSendResult, PeerMessageClientError>;
-    /** Forgets our access. False when the other side did not confirm dropping it too. */
+    /** Removes both local grants before notifying the other server. */
     readonly leave: (
       peerId: PeerId,
     ) => Effect.Effect<
@@ -100,6 +101,9 @@ export class PeerMessageClient extends Context.Service<
 
 const decodeDescriptor = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ environmentId: EnvironmentId })),
+);
+const decodeUnauthorized = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ error: Schema.Literal("unauthorized") })),
 );
 const decodeRefusal = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ error: PeerMessageRefusal })),
@@ -143,7 +147,7 @@ const answer = <A>(
   if (Option.isSome(refusal)) return Effect.fail(fail(REFUSALS[refusal.value.error]));
   return Effect.fail(
     fail(
-      status === 401
+      status === 401 && Option.isSome(decodeUnauthorized(text))
         ? "Our access there was revoked. Ask for a new invite."
         : `The other T3 Code refused the request (${status}).`,
     ),
@@ -221,6 +225,15 @@ const make = Effect.gen(function* () {
       request(grant.url).pipe(HttpClientRequest.bearerToken(new TextDecoder().decode(token.value))),
     );
     yield* requireCurrent(grant);
+    // A one-way link cannot notify us. Only the verified peer's own rejection
+    // retires this credential. A proxy error or a timeout leaves it intact.
+    if (response.status === 401 && Option.isSome(decodeUnauthorized(response.text))) {
+      const removed = yield* withdrawGrants(store, grant.peerId, {
+        by: "refusal",
+        secretName: grant.secretName,
+      }).pipe(orUnavailable);
+      if (removed.outbound) yield* secrets.remove(removed.outbound.secretName).pipe(orUnavailable);
+    }
     return response;
   });
 
@@ -259,6 +272,7 @@ const make = Effect.gen(function* () {
             // One id per environment, so an answer goes back over the grant in the other direction.
             peerId: known?.peerId ?? PeerId.make(Base64Url.encode(newPeerId)),
             grantId: PeerId.make(Base64Url.encode(newPeerId)),
+            ...(paired.grantId === undefined ? {} : { issuedGrantId: paired.grantId }),
             ...(paired.grantExpiresAt === undefined ? {} : { expiresAt: paired.grantExpiresAt }),
             label: input.label,
             environmentId: input.environmentId,
@@ -289,34 +303,35 @@ const make = Effect.gen(function* () {
 
   const leave: PeerMessageClient["Service"]["leave"] = Effect.fn("PeerMessageClient.leave")(
     function* (peerId) {
-      const state = yield* store.get.pipe(orUnavailable);
-      const grant = state.outbound.find((each) => each.peerId === peerId);
-      if (grant === undefined) return { left: false, confirmed: true };
-      const confirmed =
-        !unexpired(grant, yield* DateTime.now) ||
-        (yield* authorized(grant, (url) =>
-          HttpClientRequest.delete(`${url}${PEER_MESSAGE_LINK_ROUTE}`),
-        ).pipe(
-          // Unauthorized means the other side already dropped it.
-          Effect.map(({ status }) => status === 200 || status === 401),
-          Effect.orElseSucceed(() => false),
-        ));
-      yield* store
-        .modify((current) => [
-          undefined,
-          {
-            ...current,
-            outbound: current.outbound.filter((each) => each.secretName !== grant.secretName),
-            queue: current.queue.filter(
-              (each) =>
-                each.kind !== "continuation" ||
-                each.owner.peerId !== peerId ||
-                each.owner.grantId !== grant.grantId,
-            ),
-          },
-        ])
-        .pipe(orUnavailable);
-      yield* secrets.remove(grant.secretName).pipe(orUnavailable);
+      // End sharing locally even if the other server is slow or offline.
+      const { inbound, outbound: grant } = yield* withdrawGrants(store, peerId, {
+        by: "owner",
+      }).pipe(orUnavailable);
+      if (grant === undefined) return { left: inbound !== undefined, confirmed: true };
+      const notify = Effect.gen(function* () {
+        if (!unexpired(grant, yield* DateTime.now)) return true;
+        const token = yield* secrets.get(grant.secretName);
+        if (Option.isNone(token)) return false;
+        yield* verify(grant.url, grant.environmentId);
+        // The bearer identifies the access we are giving up. The receipt identifies
+        // the reverse access already revoked here, never a replacement pairing.
+        let request = HttpClientRequest.delete(`${grant.url}${PEER_MESSAGE_LINK_ROUTE}`);
+        if (inbound?.grantId !== undefined && inbound.environmentId === grant.environmentId) {
+          request = HttpClientRequest.setHeader(
+            request,
+            PEER_MESSAGE_REVOKED_GRANT_HEADER,
+            inbound.grantId,
+          );
+        }
+        const { status, text } = yield* exchange(
+          HttpClientRequest.bearerToken(request, new TextDecoder().decode(token.value)),
+        );
+        return status === 200 || (status === 401 && Option.isSome(decodeUnauthorized(text)));
+      });
+      const confirmed = yield* notify.pipe(
+        Effect.orElseSucceed(() => false),
+        Effect.ensuring(secrets.remove(grant.secretName).pipe(Effect.ignore({ log: true }))),
+      );
       return { left: true, confirmed };
     },
   );

@@ -1125,7 +1125,12 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(
     Layer.merge(
       PeerInbox.layer.pipe(
-        Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+        Layer.provide(
+          Layer.merge(
+            ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
+            ServerSecretStore.layer,
+          ),
+        ),
       ),
       PeerMessageClient.layer.pipe(
         Layer.provide(Layer.merge(ServerSecretStore.layer, ServerEnvironment.layerIdentity)),

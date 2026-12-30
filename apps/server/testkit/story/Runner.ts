@@ -28,6 +28,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../../src/persistence/Sqlite.ts";
+import * as ServerSecretStore from "../../src/auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../src/environment/ServerEnvironment.ts";
 import * as PeerInbox from "../../src/peerMessage/PeerInbox.ts";
 import * as PeerMessageStore from "../../src/peerMessage/PeerMessageStore.ts";
@@ -157,6 +158,16 @@ const run = Effect.fn("Story.run")(function* (
         Layer.provide(
           Layer.mergeAll(
             Layer.succeedContext(runtime),
+            Layer.succeed(
+              ServerSecretStore.ServerSecretStore,
+              ServerSecretStore.ServerSecretStore.of({
+                get: () => Effect.succeedNone,
+                set: () => Effect.void,
+                create: () => Effect.void,
+                getOrCreateRandom: () => Effect.succeed(new Uint8Array()),
+                remove: () => Effect.void,
+              }),
+            ),
             Layer.succeed(
               ServerEnvironment.ServerEnvironment,
               ServerEnvironment.ServerEnvironment.of({

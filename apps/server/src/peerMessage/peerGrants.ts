@@ -65,27 +65,59 @@ export const issueInvite = Effect.fn("peerGrants.issueInvite")(function* (
   return { code, expiresAt };
 });
 
-/** A peer leaving can remove only the grant that authenticated its request. */
-export const revokeInbound = (
-  store: PeerMessageStoreShape,
-  peerId: PeerId,
-  authenticated?: PeerInboundGrant,
-) =>
-  store.modify((state) => {
-    const inbound = state.inbound.filter(
-      (each) =>
-        each.peerId !== peerId ||
-        (authenticated !== undefined && each.tokenHash !== authenticated.tokenHash),
-    );
-    if (inbound.length === state.inbound.length) return [false, state];
+type Withdrawal =
+  | { readonly by: "owner" }
+  | {
+      readonly by: "peer";
+      readonly authenticated: PeerInboundGrant;
+      readonly receipt: string | undefined;
+    }
+  | { readonly by: "refusal"; readonly secretName: string };
+
+interface RemovedGrants {
+  readonly inbound: PeerInboundGrant | undefined;
+  readonly outbound: PeerOutboundGrant | undefined;
+}
+
+/** Decide what to remove and cancel its queued work in the same store transaction.
+ * An old DELETE or a late response can never undo a fresh pairing. */
+export const withdrawGrants = (store: PeerMessageStoreShape, peerId: PeerId, reason: Withdrawal) =>
+  store.modify<RemovedGrants>((state) => {
+    const incoming = state.inbound.find((grant) => grant.peerId === peerId);
+    const outgoing = state.outbound.find((grant) => grant.peerId === peerId);
+    const unchanged = [{ inbound: undefined, outbound: undefined }, state] as const;
+    let inbound = incoming;
+    let outbound = outgoing;
+    if (reason.by === "peer") {
+      if (
+        incoming === undefined ||
+        reason.authenticated.peerId !== peerId ||
+        incoming.tokenHash !== reason.authenticated.tokenHash
+      )
+        return unchanged;
+      // With an older server we have no receipt. Keep the other direction until a
+      // request using that particular grant receives a definitive refusal.
+      if (
+        reason.receipt === undefined ||
+        outgoing?.issuedGrantId !== reason.receipt ||
+        outgoing.environmentId !== incoming.environmentId
+      )
+        outbound = undefined;
+    } else if (reason.by === "refusal") {
+      if (outgoing?.secretName !== reason.secretName) return unchanged;
+      inbound = undefined;
+    }
+    if (!inbound && !outbound) return unchanged;
     return [
-      true,
+      { inbound, outbound },
       {
         ...state,
-        inbound,
-        queue: state.queue.filter(
-          (each) => each.kind !== "message" || each.owner.peerId !== peerId,
-        ),
+        inbound: state.inbound.filter((each) => each !== inbound),
+        outbound: state.outbound.filter((each) => each !== outbound),
+        queue: state.queue.filter((each) => {
+          if (each.owner.peerId !== peerId) return true;
+          return each.kind === "message" ? !inbound : !outbound;
+        }),
       },
     ];
   });

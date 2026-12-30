@@ -225,7 +225,7 @@ const describePeer = (peer: PeerSummary) =>
     ...(peer.grantExpiresAt === undefined
       ? []
       : [`  Their access expires at ${DateTime.formatIso(peer.grantExpiresAt)}`]),
-    `  You can message theirs: ${peer.url === null ? "no" : `yes, at ${peer.url}`}`,
+    `  Saved address for their threads: ${peer.url ?? "none"}`,
     ...(peer.outboundExpiresAt === undefined
       ? []
       : [`  Your access expires at ${DateTime.formatIso(peer.outboundExpiresAt)}`]),

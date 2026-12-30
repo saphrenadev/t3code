@@ -3,6 +3,7 @@ import { NonNegativeInt, PositiveInt } from "@t3tools/contracts/baseSchemas";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import {
   MAX_PEER_MESSAGE_BYTES,
+  PEER_MESSAGE_REVOKED_GRANT_HEADER,
   PEER_MESSAGE_LINK_ROUTE,
   PEER_MESSAGE_PAIR_ROUTE,
   PEER_MESSAGE_SEND_ROUTE,
@@ -198,7 +199,8 @@ export const layerPeerRoutes = Layer.unwrap(
       "DELETE",
       PEER_MESSAGE_LINK_ROUTE,
       Effect.fnUntraced(function* (grant) {
-        yield* inbox.revoke(grant.peerId, grant);
+        const { headers } = yield* HttpServerRequest.HttpServerRequest;
+        yield* inbox.revoke(grant.peerId, grant, headers[PEER_MESSAGE_REVOKED_GRANT_HEADER]);
         return ok({ revoked: true });
       }),
     );
@@ -258,9 +260,8 @@ export const layerAdmin = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthAccessWriteScope);
           const { peerId } = args.payload;
-          const revoked = yield* inbox.revoke(peerId).pipe(Effect.catch(internal));
           const { left, confirmed } = yield* client.leave(peerId).pipe(Effect.catch(refused));
-          return { revoked: revoked || left, unconfirmed: !confirmed };
+          return { revoked: left, unconfirmed: !confirmed };
         }),
       );
   }),
