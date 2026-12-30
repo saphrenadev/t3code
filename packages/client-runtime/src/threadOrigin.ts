@@ -29,10 +29,11 @@ export function threadReferenceRef(
   };
 }
 
-/** The thread whose agent sent `message`, here or in a linked environment. */
+/** The thread whose agent sent `message`, here or in a linked environment. A peer's is not ours to open. */
 export function messageSenderReference(
   message: Pick<OrchestrationV2ConversationMessage, "senderThreadId" | "linkedSender">,
 ): OrchestrationV2ThreadReference | null {
+  if (message.linkedSender?.peerOwner !== undefined) return null;
   return (
     message.linkedSender ??
     (message.senderThreadId === undefined ? null : { threadId: message.senderThreadId })
